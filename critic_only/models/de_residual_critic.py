@@ -33,7 +33,7 @@ class DEResidualCritic(DECritic):
         Args:
             hidden: Shared MLP outputs [B,L,D]; each token's correction uses only its causal state.
             oracle: Solver-hint flags [B]; the inherited DE term uses execution alone for oracle rows.
-            remaining_blocks: Final-checkpoint budgets [B,L], used by the inherited DE calculation.
+            remaining_blocks: Fractional final-checkpoint budgets [B,L], used by the inherited continuous convolution.
 
         Returns:
             dict: Corrected logits and residual, both FP32 [B,L,C]. The trainer uses residual for its penalty.

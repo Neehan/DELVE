@@ -13,6 +13,7 @@ from transformers import EvalPrediction, PreTrainedTokenizerFast, Qwen3Config, Q
 
 from critic_only.constants import CONFIG_FILENAME, MODEL_FILENAME
 from critic_only.data.critic_batcher import CriticBatcher
+from discovery_execution.processing.constants import CHECKPOINT_INTERVAL_TOKENS
 from critic_only.eval.metrics import compute_metrics, evaluation_report, outcome_scores
 from critic_only.models.de_critic import DECritic
 from critic_only.models.ppo_critic import PPOCritic
@@ -27,7 +28,7 @@ def test_mlp_backward_and_restore(variant: str, critic_settings: Callable[[str],
     model = create_critic(critic_settings(variant), True)
     assert type(model).__name__ == {"ppo-critic": "PPOCritic", "ppo-oracle-critic": "PPOOracleCritic",
                                   "de-critic": "DECritic", "de-residual-critic": "DEResidualCritic"}[variant]
-    batch = CriticBatcher(tokenizer)(reference_token_rows)
+    batch = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(reference_token_rows)
     labels = batch.pop("labels")
     model.train()
     prediction = model(**batch)["logits"]
@@ -82,11 +83,11 @@ def test_de_allows_regression(critic_settings: Callable[[str], CriticConfig]) ->
     assert isinstance(model, DECritic)
     with torch.no_grad():
         model.discovery.weight.zero_()
-        model.discovery.bias.fill_(30)
+        model.discovery.bias.fill_(1e6)
         model.execution.weight.zero_()
-        model.execution.bias.copy_(torch.tensor([2.0, -2.0, 1.0]))
+        model.execution.bias.copy_(torch.tensor([0.0, 2.0, -2.0, 1.0]))
     output = model.predict(torch.zeros(2, model.settings.hidden_size), torch.tensor([False, False]), torch.tensor([2, 2]))["logits"]
-    torch.testing.assert_close(output, torch.tensor([[2., -2.], [2., -2.]]))
+    torch.testing.assert_close(output, torch.tensor([[2., -2.], [2., -2.]]), atol=2e-5, rtol=2e-5)
     assert (output[:, 1] < output[:, 0]).all()
 
 
@@ -105,7 +106,7 @@ def test_oracle_de_uses_execution_head(critic_settings: Callable[[str], CriticCo
     hidden = torch.randn(2, model.settings.hidden_size)
     oracle = torch.tensor([True, True])
     prediction = model.predict(hidden, oracle, torch.tensor([2, 2]))["logits"]
-    torch.testing.assert_close(prediction, model.execution(hidden)[:, :2])
+    torch.testing.assert_close(prediction, model.execution(hidden)[:, 1:3])
     labels = torch.tensor([[0., 1.], [1., 0.]])
     model.loss(prediction[:, None, :], labels, oracle).mean().backward()
     for parameter in model.discovery.parameters():
@@ -179,31 +180,34 @@ def test_de_bfloat16_extremes_remain_finite(confidence: float, oracle: bool, rem
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_vectorized_de_matches_convolution(horizon: int, dtype: torch.dtype,
                                            critic_settings: Callable[[str], CriticConfig]) -> None:
-    """Preserve the original discrete convolution and its gradients across budgets and autocast modes."""
+    """Match independent Gauss-Legendre integration and gradients on every clipped execution segment."""
     settings = critic_settings("de-critic").model_copy(update={"horizon": horizon})
     model = DECritic(settings)
-    remaining = torch.tensor([[horizon, horizon - 1], [horizon, horizon - 1]])
+    remaining = torch.tensor([[horizon - 0.35, horizon - 1], [horizon - 0.9, horizon - 0.01]])
     hidden = torch.randn(2, 2, model.settings.hidden_size, requires_grad=True)
     with torch.autocast("cpu", dtype=dtype, enabled=dtype == torch.bfloat16):
         prediction = model.predict(hidden, torch.zeros(2, dtype=torch.bool), remaining)["logits"]
-        alpha = model.discovery(hidden).float().sigmoid().squeeze(-1)
+        rate = torch.nn.functional.softplus(model.discovery(hidden).float()).squeeze(-1)
         epsilon = model.execution(hidden).float().sigmoid()
-    curve = []
-    for end in range(horizon):
-        value = torch.zeros_like(alpha)
-        for delay in range(end + 1):
-            value = value + alpha * (1 - alpha).pow(delay) * epsilon[..., end - delay]
-        curve.append(value)
-    probabilities = torch.stack(curve, dim=-1)
     budgets = remaining[..., None] - torch.arange(horizon - 2, -1, -1)
-    expected = torch.logit(probabilities.gather(-1, budgets - 1))
+    knots = torch.arange(horizon)
+    widths = (budgets[..., None] - knots).clamp(0, 1)
+    nodes, weights = np.polynomial.legendre.leggauss(24)
+    fractions = torch.tensor((nodes + 1) / 2, dtype=torch.float32)
+    quadrature_weights = torch.tensor(weights / 2, dtype=torch.float32)
+    positions = widths[..., None] * fractions
+    execution = epsilon[..., None, :-1, None] + positions * (epsilon[..., None, 1:, None] - epsilon[..., None, :-1, None])
+    discovery_delay = budgets[..., None, None] - knots[:, None] - positions
+    density = rate[..., None, None, None] * torch.exp(-rate[..., None, None, None] * discovery_delay)
+    probabilities = (density * execution * widths[..., None] * quadrature_weights).sum((-1, -2))
+    expected = torch.logit(probabilities)
     assert prediction.dtype == torch.float32
-    torch.testing.assert_close(prediction, expected)
+    torch.testing.assert_close(prediction, expected, atol=3e-6, rtol=3e-6)
     parameters = (hidden, *model.discovery.parameters(), *model.execution.parameters())
     actual_gradients = torch.autograd.grad(prediction.sum(), parameters, retain_graph=True)
     expected_gradients = torch.autograd.grad(expected.sum(), parameters)
     for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients):
-        torch.testing.assert_close(actual_gradient, expected_gradient)
+        torch.testing.assert_close(actual_gradient, expected_gradient, atol=2e-5, rtol=2e-4)
 
 
 def test_lora_updates_adapters_only(critic_settings: Callable[[str], CriticConfig],
@@ -211,7 +215,7 @@ def test_lora_updates_adapters_only(critic_settings: Callable[[str], CriticConfi
     """Token inputs train adapters and heads while the pretrained Qwen parameters remain frozen."""
     settings = critic_settings("ppo-critic").model_copy(update={"training_mode": "lora", "lora_rank": 2, "lora_alpha": 4, "trainable_layers": 64})
     model = create_critic(settings, True)
-    batch = CriticBatcher(tokenizer)(reference_token_rows)
+    batch = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(reference_token_rows)
     logits = model(batch["inputs"], batch["oracle"], batch["remaining_blocks"])["logits"]
     labels = batch["labels"]
     model.loss(logits, labels, batch["oracle"]).mean().backward()
@@ -239,7 +243,7 @@ def test_lora_layer_selection(layer_count: int, expected_layers: set[int],
     settings = settings.model_copy(update={"model": str(directory), "training_mode": "lora",
                                            "lora_rank": 2, "lora_alpha": 4, "trainable_layers": layer_count})
     model = create_critic(settings, True)
-    batch = CriticBatcher(tokenizer)(reference_token_rows)
+    batch = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(reference_token_rows)
     model(batch["inputs"], batch["oracle"], batch["remaining_blocks"])["logits"].sum().backward()
     assert model.language_model is not None
     embedding_layer = model.language_model.get_submodule("base_model.model.embed_tokens")
@@ -278,7 +282,7 @@ def test_full_layer_selection_updates_and_restores(layer_count: int, expected_la
     Qwen3Model(config).save_pretrained(directory)
     settings = settings.model_copy(update={"model": str(directory), "training_mode": "full", "trainable_layers": layer_count})
     model = create_critic(settings, True)
-    batch = CriticBatcher(tokenizer)(reference_token_rows)
+    batch = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(reference_token_rows)
     before = {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
     trainable = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
     assert all("lora_" not in name for name in before)
@@ -301,3 +305,57 @@ def test_full_layer_selection_updates_and_restores(layer_count: int, expected_la
     restored.load_from_weights(checkpoint)
     restored.eval()
     torch.testing.assert_close(restored(batch["inputs"], batch["oracle"], batch["remaining_blocks"])["logits"], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("score", [-30., -5., -2., 0., 5., 1000.])
+def test_continuous_de_preserves_missing_discovery_mass(score: float, critic_settings: Callable[[str], CriticConfig]) -> None:
+    """Constant execution success gives epsilon*(1-exp(-rate*r)), without conditioning on discovery."""
+    model = DECritic(critic_settings("de-critic"))
+    with torch.no_grad():
+        model.discovery.weight.zero_()
+        model.discovery.bias.fill_(score)
+        model.execution.weight.zero_()
+        model.execution.bias.fill_(float(logit(0.73)))
+    budgets = torch.tensor([2., 2.25, 2.999])
+    output = model.predict(torch.zeros(3, model.settings.hidden_size), torch.zeros(3, dtype=torch.bool), budgets)["logits"]
+    rate = torch.nn.functional.softplus(torch.tensor(score, dtype=torch.float64))
+    expected = 0.73 * -torch.expm1(-rate * (budgets[:, None].double() - torch.tensor([1., 0.])))
+    torch.testing.assert_close(output.sigmoid().double(), expected, atol=2e-7, rtol=2e-5)
+
+
+@pytest.mark.parametrize("oracle", [False, True])
+def test_continuous_de_has_no_integer_budget_jump(oracle: bool, critic_settings: Callable[[str], CriticConfig]) -> None:
+    """Adjacent times around an integer budget stay close for fixed hidden states and learned curves."""
+    model = DECritic(critic_settings("de-critic").model_copy(update={"horizon": 5}))
+    hidden = torch.randn(1, model.settings.hidden_size).expand(3, -1)
+    probabilities = model.predict(hidden, torch.full((3,), oracle), torch.tensor([3.9999, 4., 4.0001]))["logits"].sigmoid()
+    torch.testing.assert_close(probabilities[0], probabilities[1], atol=1e-4, rtol=0)
+    torch.testing.assert_close(probabilities[2], probabilities[1], atol=1e-4, rtol=0)
+
+
+def test_near_endpoint_oracle_supervises_first_execution_knot(critic_settings: Callable[[str], CriticConfig]) -> None:
+    """Fractional times teach epsilon1 before the final token, with no discovery gradient."""
+    model = DECritic(critic_settings("de-critic"))
+    hidden = torch.zeros(1, model.settings.hidden_size)
+    prediction = model.predict(hidden, torch.tensor([True]), torch.tensor([2.25]))["logits"]
+    prediction[:, 0].sum().backward()
+    assert model.execution.bias.grad is not None
+    assert model.execution.bias.grad[1] > 0 and model.execution.bias.grad[2] > 0
+    assert model.discovery.bias.grad is not None and model.discovery.bias.grad.count_nonzero() == 0
+
+
+@pytest.mark.parametrize("variant", ["de-critic", "de-residual-critic"])
+def test_discrete_de_weights_are_rejected(variant: str, critic_settings: Callable[[str], CriticConfig], tmp_path: Path) -> None:
+    """Old execution heads omit the zero-time knot; reject their shape before changing any weights."""
+    model = create_critic(critic_settings(variant), True)
+    model.save(tmp_path / "old")
+    weights = load_file(tmp_path / "old" / MODEL_FILENAME)
+    weights["execution.weight"] = weights["execution.weight"][1:]
+    weights["execution.bias"] = weights["execution.bias"][1:]
+    save_file(weights, tmp_path / "old" / MODEL_FILENAME)
+    original = {name: value.detach().clone() for name, value in model.named_parameters() if value.requires_grad}
+    with pytest.raises(ValueError, match="shape differs for execution"):
+        model.load_from_weights(tmp_path / "old")
+    for name, value in model.named_parameters():
+        if value.requires_grad:
+            torch.testing.assert_close(value, original[name], rtol=0, atol=0)

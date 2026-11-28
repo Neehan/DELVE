@@ -236,7 +236,8 @@ def main() -> None:
     record = validate_training_run(args, settings, training.world_size) if training.process_index == 0 else None
     model = create_critic(settings, args.cpu)
     tokenizer = CriticInputStorage(args.data).load_tokenizer()
-    trainer = get_critic_trainer(settings.variant)(model=model, args=training, data_collator=CriticBatcher(tokenizer),
+    batcher = CriticBatcher(tokenizer, manifest["tokenization"]["settings"]["checkpoint_interval_tokens"])
+    trainer = get_critic_trainer(settings.variant)(model=model, args=training, data_collator=batcher,
                           train_dataset=dataset["train"],
                           eval_dataset=dataset["validation"],
                           compute_metrics=partial(compute_metrics, problem_keys=list(dataset["validation"]["problem_key"])))

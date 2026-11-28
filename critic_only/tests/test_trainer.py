@@ -17,6 +17,7 @@ from transformers.trainer_pt_utils import find_batch_size
 
 from critic_only.constants import DEFAULT_CHECKPOINT_LIMIT
 from critic_only.data.critic_batcher import CriticBatcher
+from discovery_execution.processing.constants import CHECKPOINT_INTERVAL_TOKENS
 from critic_only.eval.metrics import compute_metrics
 from critic_only.models.base_critic import BaseCritic
 from critic_only.models.models import CriticConfig
@@ -50,7 +51,7 @@ def make_trainer(directory: Path, settings: CriticConfig, tokenizer: PreTrainedT
                              logging_steps=1, disable_tqdm=True,
                              metric_for_best_model="terminal_nll", greater_is_better=False, seed=17,
                              remove_unused_columns=False, label_names=["labels"], report_to="none")
-    return get_critic_trainer(settings.variant)(model=model, args=args, data_collator=CriticBatcher(tokenizer), train_dataset=data,
+    return get_critic_trainer(settings.variant)(model=model, args=args, data_collator=CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS), train_dataset=data,
                        eval_dataset=data, compute_metrics=partial(compute_metrics, problem_keys=list(data["problem_key"])),
                        callbacks=callbacks)
 
@@ -144,7 +145,7 @@ def test_reference_loss_and_gradients(variant: str, mode: str,
     model.eval()
     forward = Mock(wraps=model.forward)
     monkeypatch.setattr(model, "forward", forward)
-    batcher = CriticBatcher(tokenizer)
+    batcher = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)
     batch = batcher(rows)
     assert find_batch_size(batch) == len(rows)
     actual, outputs = trainer.compute_loss(model, batch, return_outputs=True)
@@ -194,7 +195,7 @@ def test_accumulation_matches_full_batch(variant: str, mode: str, critic_setting
             use_cpu=True, save_strategy="no", logging_strategy="no", disable_tqdm=True,
             remove_unused_columns=False, label_names=["labels"], report_to="none", seed=17)
         trainer = get_critic_trainer(settings.variant)(model=model, args=args, train_dataset=dataset,
-            data_collator=CriticBatcher(tokenizer))
+            data_collator=CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS))
         trainer.train()
         updates.append({name: parameter.detach().clone() for name, parameter in model.named_parameters()
                         if parameter.requires_grad})
@@ -207,7 +208,7 @@ def test_batcher_uses_only_references(tokenizer: PreTrainedTokenizerFast,
     reference_token_rows: list[dict[str, Any]]) -> None:
     """No-reference inputs can change without affecting model tensors or doubling batch size."""
     rows = reference_token_rows
-    batcher = CriticBatcher(tokenizer)
+    batcher = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)
     expected = batcher(rows)
     changed = [{**row, "input_ids": None} for row in rows]
     actual = batcher(changed)

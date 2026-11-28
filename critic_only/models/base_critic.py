@@ -113,7 +113,7 @@ class BaseCritic(nn.Module, ABC):
         Args:
             hidden: MLP outputs [B,L,D] for token prediction.
             oracle: Solver-sketch flags [B]; DE uses these to select execution-only predictions.
-            remaining_blocks: Whole-block final budget [B,L], aligned with hidden states.
+            remaining_blocks: Fractional final budget [B,L], aligned with hidden states.
 
         Returns:
             dict: Float32 logits [B,L,H-1], in absolute checkpoint order 2× through H×.

@@ -90,7 +90,8 @@ def main() -> None:
                                  per_device_eval_batch_size=args.batch_size, remove_unused_columns=False,
                                  label_names=["labels"], report_to="none", disable_tqdm=True)
     tokenizer = CriticInputStorage(args.data).load_tokenizer()
-    trainer = get_critic_trainer(settings.variant)(model=model, args=training, data_collator=CriticBatcher(tokenizer))
+    batcher = CriticBatcher(tokenizer, cache["tokenization"]["settings"]["checkpoint_interval_tokens"])
+    trainer = get_critic_trainer(settings.variant)(model=model, args=training, data_collator=batcher)
     result = trainer.predict(cast(Any, dataset))
     if trainer.is_world_process_zero():
         save_evaluation(result, dataset, args)

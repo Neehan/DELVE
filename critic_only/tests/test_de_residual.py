@@ -13,6 +13,7 @@ from transformers import PreTrainedTokenizerFast
 from critic_only.cli import train
 from critic_only.constants import DEFAULT_RESIDUAL_PENALTY
 from critic_only.data.critic_batcher import CriticBatcher
+from discovery_execution.processing.constants import CHECKPOINT_INTERVAL_TOKENS
 from critic_only.models.de_critic import DECritic
 from critic_only.models.de_residual_critic import DEResidualCritic
 from critic_only.models.loader import create_critic
@@ -55,7 +56,7 @@ def test_residual_penalty_matches_masked_objective(penalty: float, oracle_weight
     trainer = make_trainer(tmp_path / 'run', settings, tokenizer, rows, [])
     assert isinstance(trainer, DEResidualTrainer)
     model = cast(DEResidualCritic, trainer.model)
-    batch = CriticBatcher(tokenizer)(rows)
+    batch = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(rows)
     logits = torch.randn(2, 4, 2, requires_grad=True)
     residual = torch.tensor([[[1000., 1000.], [.2, -.3], [.4, -.5], [.6, -.7]],
                              [[1000., 1000.], [.8, -.9], [1000., 1000.], [1000., 1000.]]], requires_grad=True)
@@ -88,7 +89,7 @@ def test_residual_updates_and_checkpoint_restore(mode: str, critic_settings: Cal
     rows = [reference_token_rows[0], {**reference_token_rows[1], 'oracle': True}]
     trainer = make_trainer(tmp_path / 'run', settings, tokenizer, rows, [])
     model = cast(DEResidualCritic, trainer.model)
-    batch = CriticBatcher(tokenizer)(rows)
+    batch = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(rows)
     trainer.compute_loss(model, batch).backward()
     for head in (model.discovery, model.execution, model.residual_head):
         assert head.weight.grad is not None and head.weight.grad.abs().sum() > 0
@@ -115,7 +116,7 @@ def test_oracle_residual_does_not_train_discovery(critic_settings: Callable[[str
         model.residual_head.bias.fill_(0.4)
     hidden = torch.randn(2, 3, model.settings.hidden_size)
     output = model.predict(hidden, torch.ones(2, dtype=torch.bool), torch.full((2, 3), 2))
-    torch.testing.assert_close(output['logits'], model.execution(hidden)[..., :2] + 0.4)
+    torch.testing.assert_close(output['logits'], model.execution(hidden)[..., 1:3] + 0.4)
     output['logits'].sum().backward()
     assert model.discovery.weight.grad is not None
     assert model.discovery.weight.grad.count_nonzero() == 0

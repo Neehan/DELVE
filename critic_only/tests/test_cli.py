@@ -448,7 +448,7 @@ def test_finer_setup_to_native_model(prepared_inputs: CollectionFixture, tokeniz
         model_settings = settings.model_copy(update={"training_mode": mode, "trainable_layers": None if mode == "head" else 1,
             "lora_rank": 2 if mode == "lora" else None, "lora_alpha": 4 if mode == "lora" else None})
         critic = create_critic(model_settings, True)
-        batch = CriticBatcher(tokenizer)(rows)
+        batch = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(rows)
         logits = critic(batch["inputs"], batch["oracle"], batch["remaining_blocks"])["logits"]
         loss = critic.loss(logits, batch["labels"], batch["oracle"])
         assert torch.isfinite(loss).all()
