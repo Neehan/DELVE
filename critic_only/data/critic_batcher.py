@@ -13,18 +13,22 @@ class CriticBatcher:
     Each row supplies one reference-containing input and a binary label for each future checkpoint. __call__ pads token sequences and solver masks and rejects missing references.
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase) -> None:
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, checkpoint_interval_tokens: int) -> None:
         """Use a tokenizer to pad critic conversations.
 
         Args:
             tokenizer: Right-padding tokenizer for critic conversations.
+            checkpoint_interval_tokens: Generated tokens per analysis block, read from the saved input manifest.
 
         Returns:
             None. Stores the tokenizer used by __call__.
         """
         if tokenizer.padding_side != "right" or tokenizer.pad_token_id is None:
             raise ValueError("critic batches require right padding and a pad token")
+        if checkpoint_interval_tokens <= 0:
+            raise ValueError("checkpoint interval must be positive")
         self.tokenizer = tokenizer
+        self.checkpoint_interval_tokens = checkpoint_interval_tokens
 
     def __call__(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
         """Select one reference-containing input per row and assemble the model tensors.
@@ -47,10 +51,13 @@ class CriticBatcher:
             raise ValueError("curve labels must cover every checkpoint after the 1× input")
         solver_masks = [row["privileged_solver_mask"] for row in rows]
         inputs = self._pad_solver_inputs(reference_inputs, solver_masks)
-        # All interior tokens precede 1×: ceil(remaining budget) is one block above the endpoint budget.
+        # Count generated content only; prompts, references and padding do not consume solver budget.
+        elapsed_blocks = (inputs["solver_mask"].cumsum(dim=-1).float() / self.checkpoint_interval_tokens).clamp_max(1)
         endpoint_positions = inputs["attention_mask"].sum(dim=-1) - 1
         token_positions = torch.arange(inputs["input_ids"].shape[1])
-        remaining_blocks = remaining_blocks[:, None] + (token_positions[None, :] < endpoint_positions[:, None]).long()
+        # The saved 1× boundary is known; anchor it despite small retokenization count differences.
+        elapsed_blocks = torch.where(token_positions[None, :] >= endpoint_positions[:, None], 1.0, elapsed_blocks)
+        remaining_blocks = remaining_blocks[:, None] + 1 - elapsed_blocks
         return {"labels": labels, "inputs": inputs,
                 "oracle": torch.tensor([row["oracle"] for row in rows], dtype=torch.bool),
                 "remaining_blocks": remaining_blocks}

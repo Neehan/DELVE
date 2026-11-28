@@ -20,7 +20,7 @@ class CriticConfig(BaseModel):
         data_signature: Hash of the prepared input cache, checked when resuming.
         training_mode: head runs frozen Qwen on tokens; lora/full adapt selected final blocks.
         lora_rank: Adapter rank in LoRA mode; None otherwise.
-        lora_alpha: Adapter scaling numerator (scale = alpha/rank); unrelated to DE alpha. None outside LoRA mode.
+        lora_alpha: Adapter scaling numerator (scale = alpha/rank); unrelated to DE discovery. None outside LoRA mode.
         trainable_layers: Number of final blocks to train in LoRA/full modes, capped at model depth; None in head mode.
         oracle_weight: Loss multiplier for solver histories containing sketches; unaided weight is one.
         residual_penalty: Squared logit-correction penalty for de-residual-critic; None for other variants.

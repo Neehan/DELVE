@@ -4,7 +4,9 @@ Predict correctness at 2×–5× from an approximately 1× solver prefix, where 
 
 All critics apply a width-512 GELU MLP to every solver token’s final-layer hidden state. Training averages BCE over four checkpoints and solver tokens, then across trajectories. Instructions, references and padding receive no loss. Validation measures the 1× endpoint on unaided histories; 5× `terminal_nll` selects the best checkpoint.
 
-PPO predicts four unrestricted logits. DE combines geometric discovery with an execution curve; oracle histories use execution alone. DE rounds remaining budgets up to whole blocks, and execution probabilities may decrease across checkpoints.
+PPO predicts four unrestricted logits. DE uses continuous discovery times: `V(r) = ∫₀ʳ λ exp(-λu) ε(r-u) du`, where `λ = softplus(discovery score)`. Execution probabilities at times 0–H are linearly interpolated and may decrease after revisions; oracle histories use `ε(r)` directly. The convolution is integrated analytically in log space. Generated-token counts estimate fractional elapsed blocks, with the saved 1× endpoint anchored exactly; prompts and references consume no solver budget.
+
+Existing tokenized inputs remain usable. Continuous DE requires fresh training; older discrete-DE checkpoints have a different execution-head shape and must be evaluated with their original code revision.
 
 `de-residual-critic` inherits DE and adds a zero-initialized correction to each checkpoint logit. Its trainer adds `λ × residual²` to BCE using the same token masks and trajectory weights. `--residual-penalty` sets λ (untuned default `0.01`; `0` disables the penalty). Reported NLL/Brier and checkpoint selection use corrected predictions without adding the penalty.
 

@@ -11,6 +11,7 @@ from transformers import PreTrainedTokenizerFast
 
 from critic_only.data.solver_tokens import conversation_spans, solver_token_mask
 from critic_only.data.critic_batcher import CriticBatcher
+from discovery_execution.processing.constants import CHECKPOINT_INTERVAL_TOKENS
 from critic_only.data.tokenizer import PrefixTokenizer
 from critic_only.data.storage import CriticInputStorage
 from critic_only.models.base_critic import BaseCritic
@@ -178,7 +179,7 @@ def test_invalid_supervision_masks_rejected(mask: list[bool], tokenizer: PreTrai
     """Reject masks with no targets, wrong length or an unsupervised terminal position before training."""
     row = {**reference_token_rows[0], "privileged_solver_mask": mask}
     with pytest.raises(ValueError, match="solver mask"):
-        CriticBatcher(tokenizer)([row])
+        CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)([row])
 
 
 @pytest.mark.parametrize("variant", ["ppo-oracle-critic", "de-critic", "de-residual-critic"])
@@ -191,8 +192,8 @@ def test_padding_cannot_change_values_or_gradients(variant: str, mode: str, crit
     model = create_critic(settings, True).eval()
     rows = [{**reference_token_rows[0], "privileged_input_ids": [2, 3], "privileged_solver_mask": [False, True]},
             reference_token_rows[1]]
-    batch = CriticBatcher(tokenizer)(rows)
-    single = CriticBatcher(tokenizer)(rows[:1])
+    batch = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(rows)
+    single = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(rows[:1])
     values = model(batch["inputs"], batch["oracle"], batch["remaining_blocks"])["logits"]
     expected = model(single["inputs"], single["oracle"], single["remaining_blocks"])["logits"]
     torch.testing.assert_close(values[:1, :2], expected)
@@ -213,7 +214,7 @@ def test_head_and_finetuning_initial_token_values_match(mode: str, critic_settin
     live.get_submodule("prediction_head").load_state_dict(head.get_submodule("prediction_head").state_dict())
     rows = [reference_token_rows[0], {**reference_token_rows[1], "privileged_input_ids": [2, 3],
                                     "privileged_solver_mask": [False, True]}]
-    batch = CriticBatcher(tokenizer)(rows)
+    batch = CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS)(rows)
     with torch.no_grad():
         expected = head(batch["inputs"], batch["oracle"], batch["remaining_blocks"])["logits"]
         actual = live(batch["inputs"], batch["oracle"], batch["remaining_blocks"])["logits"]

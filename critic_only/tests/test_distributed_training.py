@@ -20,6 +20,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast, TrainingArgumen
 
 from critic_only.constants import MODEL_FILENAME
 from critic_only.data.critic_batcher import CriticBatcher
+from discovery_execution.processing.constants import CHECKPOINT_INTERVAL_TOKENS
 from critic_only.models.loader import create_critic
 from critic_only.models.models import CriticConfig
 from critic_only.trainer.loader import get_critic_trainer
@@ -42,7 +43,7 @@ def run_training(directory: Path, batch_size: int, accumulation: int) -> None:
         with torch.no_grad():
             cast(nn.Linear, model.get_submodule("residual_head")).bias.fill_(0.2)
     trainer = get_critic_trainer(settings.variant)(model=model, args=args,
-        train_dataset=Dataset.from_list(rows[:4]), data_collator=CriticBatcher(tokenizer))
+        train_dataset=Dataset.from_list(rows[:4]), data_collator=CriticBatcher(tokenizer, CHECKPOINT_INTERVAL_TOKENS))
     trainer.train()
     prediction = trainer.predict(cast(Any, Dataset.from_list(rows)))
     trainer.save_model(str(output))
