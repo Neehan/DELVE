@@ -383,6 +383,7 @@ def test_default_recipe_starts_full_tuning_without_head_source(monkeypatch: pyte
     args.cpu = True
     training = train.training_arguments(args)
     assert training.num_train_epochs == 1
+    assert training.save_total_limit == 2
     assert training.get_warmup_steps(500) == 25
     assert training.data_seed == training.seed == 1234
 
