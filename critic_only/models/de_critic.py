@@ -1,12 +1,12 @@
-"""Convolve continuous discovery times with an execution-correctness curve at each solver token."""
+"""Predict checkpoint correctness by combining time to discover a strategy with time to execute it."""
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
 from critic_only.constants import (
-    DE_LOG_RATE_THRESHOLD,
-    DE_SMALL_INTERVAL_THRESHOLD,
+    DE_EXPONENTIAL_SERIES_THRESHOLD,
+    DE_LOG_DISCOVERY_RATE_THRESHOLD,
     INPUT_PREFIX_BLOCKS,
     VALUE_OUTPUT_SIZE,
 )
@@ -15,180 +15,189 @@ from critic_only.models.models import CriticConfig
 
 
 class DECritic(BaseCritic):
-    """Predict V(r) = integral_0^r rate*exp(-rate*u)*epsilon(r-u) du.
+    """Learn a discovery rate and an execution-correctness curve from each solver token.
 
-    predict learns a positive discovery rate and execution probabilities at 0 through H blocks. Execution is linear between knots and may decrease after revisions. Oracle histories use epsilon(r) directly. Helpers integrate each linear segment analytically and return stable success/failure logits; BaseCritic owns encoding, loss and checkpoint storage.
+    The execution head predicts probabilities at 0, 1, ..., H blocks; straight lines between those values define a continuous curve. Unaided value integrates exponential discovery against that curve analytically, one execution interval at a time. The labeled targets remain the discrete checkpoints 2× through H×.
+
+    predict returns execution alone for oracle histories and the discovery–execution convolution for unaided histories. Helpers map target checkpoints to remaining time, evaluate execution between whole blocks, and integrate over possible discovery times. BaseCritic owns encoding, loss and checkpoint storage; DEResidualCritic reuses predict before adding its correction.
     """
 
-    execution_knots: Tensor
-    checkpoint_offsets: Tensor
+    execution_interval_starts: Tensor
+    target_checkpoints: Tensor
 
     def __init__(self, settings: CriticConfig) -> None:
-        """Create the discovery-rate head and execution knots, including zero additional execution time.
+        """Create the discovery and execution heads and fixed block positions.
 
         Args:
-            settings: Shared MLP width and maximum solver horizon in blocks.
+            settings: Shared MLP width and total horizon H in blocks.
         Returns:
-            None. Fixed knot and target offsets move with the model but are not checkpoint parameters.
+            None. Execution predicts correctness after 0, 1, ..., H execution blocks.
         """
         super().__init__(settings)
-        self.discovery = nn.Linear(
-            settings.hidden_size, VALUE_OUTPUT_SIZE, dtype=torch.float32
-        )
-        self.execution = nn.Linear(
-            settings.hidden_size, settings.horizon + 1, dtype=torch.float32
-        )
+        self.discovery = nn.Linear(settings.hidden_size, VALUE_OUTPUT_SIZE, dtype=torch.float32)
+        self.execution = nn.Linear(settings.hidden_size, settings.horizon + 1, dtype=torch.float32)
+        # Both buffers store fixed positions, not learned values; PyTorch moves them with the model.
+        # Execution intervals are [0,1], [1,2], ..., [H-1,H]; store their starting blocks.
         self.register_buffer(
-            "execution_knots",
-            torch.arange(settings.horizon, dtype=torch.float32),
-            persistent=False,
+            "execution_interval_starts", torch.arange(settings.horizon, dtype=torch.float32), persistent=False
         )
-        targets = torch.arange(INPUT_PREFIX_BLOCKS + 1, settings.horizon + 1)
+        # These are absolute targets: [2,3,4,5] when the input ends at 1× and H=5.
         self.register_buffer(
-            "checkpoint_offsets", settings.horizon - targets, persistent=False
+            "target_checkpoints", torch.arange(INPUT_PREFIX_BLOCKS + 1, settings.horizon + 1), persistent=False
         )
 
-    def predict(
-        self, hidden: Tensor, oracle: Tensor, remaining_blocks: Tensor
-    ) -> dict[str, Tensor]:
-        """Evaluate the continuous convolution or oracle execution curve at each target's remaining time.
+    def predict(self, hidden: Tensor, oracle: Tensor, remaining_blocks: Tensor) -> dict[str, Tensor]:
+        """Predict the target curve, selecting execution alone when the solver received a sketch.
 
         Args:
-            hidden: Shared MLP states [B,L,D], or [B,D] for endpoint-only calls.
-            oracle: Solver-hint flags [B]; critic-only references are not interventions.
-            remaining_blocks: Fractional time until H, aligned with hidden's leading dimensions.
+            hidden: Shared MLP states [B,L,D], or [B,D] for endpoint calls.
+            oracle: Solver-hint flags [B]; critic-only reference solutions do not count as hints.
+            remaining_blocks: Fractional blocks until H, aligned with hidden's leading dimensions.
         Returns:
-            dict: FP32 logits [...,H-1] for the same absolute checkpoints used by PPOCritic.
+            dict: FP32 logits [...,H-1] for correctness at checkpoints 2× through H×.
         """
         discovery_logits = self.discovery(hidden).float()
         execution_logits = self.execution(hidden).float()
-        target_budgets = remaining_blocks[..., None].float() - self.checkpoint_offsets
-        unaided = self._convolve_execution(
-            discovery_logits, execution_logits, target_budgets
-        )
-        execution = self._interpolate_execution(execution_logits, target_budgets)
-        oracle_mask = oracle.reshape((-1,) + (1,) * (execution.ndim - 1))
-        # A supplied strategy has no discovery delay; use its execution curve directly.
-        return {"logits": torch.where(oracle_mask, execution, unaided)}
+        target_remaining_blocks = self._remaining_blocks_at_targets(remaining_blocks)
+        unaided_curve = self._compute_unaided_curve(discovery_logits, execution_logits, target_remaining_blocks)
+        execution_curve = self._compute_execution_curve(execution_logits, target_remaining_blocks)
+        oracle_mask = oracle.reshape((-1,) + (1,) * (execution_curve.ndim - 1))
+        # Oracle supplies the strategy: select execution alone, without a discovery delay.
+        return {"logits": torch.where(oracle_mask, execution_curve, unaided_curve)}
 
-    def _interpolate_execution(
-        self, execution_logits: Tensor, budgets: Tensor
-    ) -> Tensor:
-        """Interpolate execution probabilities, retaining finite logits even for extreme head outputs.
+    def _remaining_blocks_at_targets(self, remaining_blocks: Tensor) -> Tensor:
+        """Convert time until H into time until each absolute target checkpoint.
 
         Args:
-            execution_logits: Logits at execution times 0 through H, [...,H+1].
-            budgets: Target times [...,H-1], each within [0,H].
+            remaining_blocks: Fractional blocks until the final checkpoint, [...].
         Returns:
-            Tensor: Execution-only logits [...,H-1]; no discovery parameters enter this curve.
+            Tensor: Blocks until each target [...,H-1]; at elapsed 0.75, targets 2–5 need 1.25–4.25 blocks.
         """
-        lower = budgets.floor().long().clamp_max(self.settings.horizon - 1)
-        fraction = budgets - lower
-        left, right = execution_logits.gather(-1, lower), execution_logits.gather(
-            -1, lower + 1
-        )
-        log_left, log_right = torch.log1p(-fraction), fraction.log()
-        success = torch.logaddexp(
-            log_left + F.logsigmoid(left), log_right + F.logsigmoid(right)
-        )
-        failure = torch.logaddexp(
-            log_left + F.logsigmoid(-left), log_right + F.logsigmoid(-right)
-        )
-        return success - failure
+        elapsed_blocks = self.settings.horizon - remaining_blocks.float()
+        return self.target_checkpoints - elapsed_blocks[..., None]
 
-    def _convolve_execution(
-        self, discovery_logits: Tensor, execution_logits: Tensor, budgets: Tensor
-    ) -> Tensor:
-        """Integrate each execution segment against exponential discovery, including failure to discover.
+    def _compute_execution_curve(self, execution_logits: Tensor, target_remaining_blocks: Tensor) -> Tensor:
+        """Evaluate execution correctness at fractional times using neighboring whole-block predictions.
 
         Args:
-            discovery_logits: Unconstrained discovery scores [...,1]; rate = softplus(score).
-            execution_logits: Execution logits at integer knots [...,H+1].
-            budgets: Fractional remaining times [...,H-1].
+            execution_logits: Execution logits at 0, 1, ..., H blocks, [...,H+1].
+            target_remaining_blocks: Times to evaluate within [0,H], [...,H-1].
         Returns:
-            Tensor: Unaided success logits [...,H-1], without normalization conditional on discovery.
+            Tensor: Execution-only logits [...,H-1]. For example, epsilon(1.25)=0.75*epsilon(1)+0.25*epsilon(2).
         """
-        # log(softplus(x)) approaches x for negative x; avoid underflow before taking the log.
-        log_rate = torch.where(
-            discovery_logits < DE_LOG_RATE_THRESHOLD,
-            discovery_logits,
-            F.softplus(discovery_logits.clamp_min(DE_LOG_RATE_THRESHOLD)).log(),
+        interval_start = target_remaining_blocks.floor().long().clamp_max(self.settings.horizon - 1)
+        fraction_into_interval = target_remaining_blocks - interval_start
+        start_logits = execution_logits.gather(-1, interval_start)
+        end_logits = execution_logits.gather(-1, interval_start + 1)
+        log_start_weight = torch.log1p(-fraction_into_interval)
+        log_end_weight = fraction_into_interval.log()
+        # Average probabilities, not logits; compute success and failure separately for numerical stability.
+        log_success = torch.logaddexp(
+            log_start_weight + F.logsigmoid(start_logits), log_end_weight + F.logsigmoid(end_logits)
         )
-        rate = F.softplus(discovery_logits)
-        log_left, log_right = self._discovery_weights(rate, log_rate, budgets)
-        success = torch.cat(
-            (
-                log_left + F.logsigmoid(execution_logits[..., None, :-1]),
-                log_right + F.logsigmoid(execution_logits[..., None, 1:]),
-            ),
-            dim=-1,
-        ).logsumexp(-1)
-        failure = torch.cat(
-            (
-                log_left + F.logsigmoid(-execution_logits[..., None, :-1]),
-                log_right + F.logsigmoid(-execution_logits[..., None, 1:]),
-            ),
-            dim=-1,
-        ).logsumexp(-1)
-        # No discovery before r has probability exp(-rate*r) and contributes failure, not success.
-        failure = torch.logaddexp(failure, -rate * budgets)
-        return success - failure
+        log_failure = torch.logaddexp(
+            log_start_weight + F.logsigmoid(-start_logits), log_end_weight + F.logsigmoid(-end_logits)
+        )
+        return log_success - log_failure
 
-    def _discovery_weights(
-        self, rate: Tensor, log_rate: Tensor, budgets: Tensor
+    def _compute_unaided_curve(
+        self, discovery_logits: Tensor, execution_logits: Tensor, target_remaining_blocks: Tensor
+    ) -> Tensor:
+        """Compute V(r)=integral_0^r rate*exp(-rate*u)*epsilon(r-u) du.
+
+        Args:
+            discovery_logits: Unconstrained discovery scores [...,1]; rate=softplus(score).
+            execution_logits: Execution logits at 0 through H blocks, [...,H+1].
+            target_remaining_blocks: Fractional blocks until each target, [...,H-1].
+        Returns:
+            Tensor: Unaided logits [...,H-1], counting failure to discover before the target as failure.
+        """
+        discovery_rate = F.softplus(discovery_logits)
+        # For very negative scores, log(softplus(score)) equals score to numerical precision.
+        use_log_rate_limit = discovery_logits < DE_LOG_DISCOVERY_RATE_THRESHOLD
+        bounded_discovery_logits = torch.where(
+            use_log_rate_limit, DE_LOG_DISCOVERY_RATE_THRESHOLD, discovery_logits
+        )
+        log_discovery_rate = torch.where(
+            use_log_rate_limit, discovery_logits, F.softplus(bounded_discovery_logits).log()
+        )
+        log_start_weight, log_end_weight = self._compute_discovery_weights(
+            discovery_rate, log_discovery_rate, target_remaining_blocks
+        )
+        # Sum the integrated discovery weights times execution success at each interval's two ends.
+        log_success = torch.cat((
+            log_start_weight + F.logsigmoid(execution_logits[..., None, :-1]),
+            log_end_weight + F.logsigmoid(execution_logits[..., None, 1:]),
+        ), dim=-1).logsumexp(-1)
+        log_execution_failure = torch.cat((
+            log_start_weight + F.logsigmoid(-execution_logits[..., None, :-1]),
+            log_end_weight + F.logsigmoid(-execution_logits[..., None, 1:]),
+        ), dim=-1).logsumexp(-1)
+        # Failure means either never discovering, or discovering but executing incorrectly.
+        log_no_discovery = -discovery_rate * target_remaining_blocks
+        log_failure = torch.logaddexp(log_execution_failure, log_no_discovery)
+        return log_success - log_failure
+
+    def _compute_discovery_weights(
+        self, discovery_rate: Tensor, log_discovery_rate: Tensor, target_remaining_blocks: Tensor
     ) -> tuple[Tensor, Tensor]:
-        """Integrate the two linear basis weights of each execution segment, entirely in log space.
+        """Analytically integrate each linear execution interval against exponential discovery.
 
         Args:
-            rate, log_rate: Discovery rate and its stable logarithm, [...,1].
-            budgets: Remaining execution/discovery time [...,H-1].
+            discovery_rate, log_discovery_rate: Positive rate and its stable logarithm, [...,1].
+            target_remaining_blocks: Fractional blocks until each target, [...,H-1].
         Returns:
-            tuple: Log weights [...,H-1,H] multiplying each segment's left and right execution probabilities.
+            tuple: Log weights [...,H-1,H] multiplying execution at each interval's start and end.
         """
-        width = (budgets[..., None] - self.execution_knots).clamp(0, 1)
-        # Empty intervals get zero mass below; use a positive width while evaluating logarithms.
-        safe_width = torch.where(width > 0, width, torch.ones_like(width))
-        log_mass_ratio, mean_fraction = self._interval_moments(
-            rate[..., None] * safe_width
+        # Example: r=1.25 includes [0,1] and [1,1.25]; all later execution intervals have zero width.
+        interval_width = (target_remaining_blocks[..., None] - self.execution_interval_starts).clamp(0, 1)
+        # Avoid log(0) for empty intervals; their probability mass is explicitly zeroed below.
+        nonzero_width = torch.where(interval_width > 0, interval_width, torch.ones_like(interval_width))
+        log_mass_ratio, mean_execution_fraction = self._compute_discovery_interval_terms(
+            discovery_rate[..., None] * nonzero_width
         )
-        delay = (budgets[..., None] - self.execution_knots - width).clamp_min(0)
-        # Integral mass is exp(-rate*delay)*(1-exp(-rate*width)).
-        log_mass = (
-            -rate[..., None] * delay
-            + log_rate[..., None]
-            + safe_width.log()
-            + log_mass_ratio
+        shortest_discovery_wait = (
+            target_remaining_blocks[..., None] - self.execution_interval_starts - interval_width
+        ).clamp_min(0)
+        # Discovery mass for this interval is exp(-rate*wait)*(1-exp(-rate*width)).
+        log_discovery_mass = (
+            -discovery_rate[..., None] * shortest_discovery_wait
+            + log_discovery_rate[..., None] + nonzero_width.log() + log_mass_ratio
         )
-        log_mass = log_mass.masked_fill(width == 0, -torch.inf)
-        # The mean position within the clipped segment splits its mass between neighboring knots.
-        right_fraction = safe_width * mean_fraction
-        return log_mass + torch.log1p(-right_fraction), log_mass + right_fraction.log()
+        log_discovery_mass = log_discovery_mass.masked_fill(interval_width == 0, -torch.inf)
+        # Linear execution splits that mass between the interval's two whole-block predictions.
+        end_weight_fraction = nonzero_width * mean_execution_fraction
+        return (
+            log_discovery_mass + torch.log1p(-end_weight_fraction),
+            log_discovery_mass + end_weight_fraction.log(),
+        )
 
-    def _interval_moments(self, rate_times_width: Tensor) -> tuple[Tensor, Tensor]:
-        """Evaluate exponential segment mass and mean position without cancellation at small rates.
+    def _compute_discovery_interval_terms(self, rate_times_width: Tensor) -> tuple[Tensor, Tensor]:
+        """Compute the exponential terms used to integrate discovery within one execution interval.
 
         Args:
-            rate_times_width: Nonnegative dimensionless rate*interval-width tensor.
+            rate_times_width: Discovery rate times the included interval width, z>=0.
         Returns:
-            tuple: log((1-exp(-z))/z) and 1/(1-exp(-z))-1/z, with their limits at z=0.
+            tuple: log((1-exp(-z))/z), used for interval probability mass; and 1/(1-exp(-z))-1/z, the mean fractional execution position inside that interval.
         """
-        small = rate_times_width.clamp_max(DE_SMALL_INTERVAL_THRESHOLD)
-        # Taylor limits: log mass ratio = -z/2 + z²/24 - z⁴/2880 + z⁶/181440.
-        small_log_mass = (
-            -small / 2
-            + small.square() / 24
-            - small.pow(4) / 2880
-            + small.pow(6) / 181440
+        # Near zero, direct formulas subtract almost equal numbers and lose precision.
+        # These series evaluate the same expressions; they do not change the DE model.
+        use_series = rate_times_width < DE_EXPONENTIAL_SERIES_THRESHOLD
+        # Explicit branches preserve the derivative at the switch; clamp can zero it at equality.
+        small_rate_width = torch.where(use_series, rate_times_width, DE_EXPONENTIAL_SERIES_THRESHOLD)
+        series_log_mass_ratio = (
+            -small_rate_width / 2 + small_rate_width.square() / 24
+            - small_rate_width.pow(4) / 2880 + small_rate_width.pow(6) / 181440
         )
-        # Conditional mean within a unit interval = 1/2 + z/12 - z³/720 + z⁵/30240.
-        small_mean = 0.5 + small / 12 - small.pow(3) / 720 + small.pow(5) / 30240
-        safe = rate_times_width.clamp_min(DE_SMALL_INTERVAL_THRESHOLD)
-        mass = -torch.expm1(-safe)
-        regular_log_mass, regular_mean = (
-            mass.log() - safe.log(),
-            mass.reciprocal() - safe.reciprocal(),
+        series_mean_execution_fraction = (
+            0.5 + small_rate_width / 12 - small_rate_width.pow(3) / 720 + small_rate_width.pow(5) / 30240
         )
-        use_series = rate_times_width < DE_SMALL_INTERVAL_THRESHOLD
-        return torch.where(use_series, small_log_mass, regular_log_mass), torch.where(
-            use_series, small_mean, regular_mean
+        # Away from zero, use the exact expressions. expm1 accurately computes exp(-z)-1.
+        bounded_rate_width = torch.where(use_series, DE_EXPONENTIAL_SERIES_THRESHOLD, rate_times_width)
+        interval_mass = -torch.expm1(-bounded_rate_width)
+        log_mass_ratio = interval_mass.log() - bounded_rate_width.log()
+        mean_execution_fraction = interval_mass.reciprocal() - bounded_rate_width.reciprocal()
+        return (
+            torch.where(use_series, series_log_mass_ratio, log_mass_ratio),
+            torch.where(use_series, series_mean_execution_fraction, mean_execution_fraction),
         )

@@ -190,14 +190,14 @@ def test_vectorized_de_matches_convolution(horizon: int, dtype: torch.dtype,
         rate = torch.nn.functional.softplus(model.discovery(hidden).float()).squeeze(-1)
         epsilon = model.execution(hidden).float().sigmoid()
     budgets = remaining[..., None] - torch.arange(horizon - 2, -1, -1)
-    knots = torch.arange(horizon)
-    widths = (budgets[..., None] - knots).clamp(0, 1)
+    execution_interval_starts = torch.arange(horizon)
+    widths = (budgets[..., None] - execution_interval_starts).clamp(0, 1)
     nodes, weights = np.polynomial.legendre.leggauss(24)
     fractions = torch.tensor((nodes + 1) / 2, dtype=torch.float32)
     quadrature_weights = torch.tensor(weights / 2, dtype=torch.float32)
     positions = widths[..., None] * fractions
     execution = epsilon[..., None, :-1, None] + positions * (epsilon[..., None, 1:, None] - epsilon[..., None, :-1, None])
-    discovery_delay = budgets[..., None, None] - knots[:, None] - positions
+    discovery_delay = budgets[..., None, None] - execution_interval_starts[:, None] - positions
     density = rate[..., None, None, None] * torch.exp(-rate[..., None, None, None] * discovery_delay)
     probabilities = (density * execution * widths[..., None] * quadrature_weights).sum((-1, -2))
     expected = torch.logit(probabilities)
@@ -307,7 +307,7 @@ def test_full_layer_selection_updates_and_restores(layer_count: int, expected_la
     torch.testing.assert_close(restored(batch["inputs"], batch["oracle"], batch["remaining_blocks"])["logits"], expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("score", [-30., -5., -2., 0., 5., 1000.])
+@pytest.mark.parametrize("score", [-30., -20.001, -20., -19.999, -5., -2., 0., 5., 1000.])
 def test_continuous_de_preserves_missing_discovery_mass(score: float, critic_settings: Callable[[str], CriticConfig]) -> None:
     """Constant execution success gives epsilon*(1-exp(-rate*r)), without conditioning on discovery."""
     model = DECritic(critic_settings("de-critic"))
@@ -318,9 +318,13 @@ def test_continuous_de_preserves_missing_discovery_mass(score: float, critic_set
         model.execution.bias.fill_(float(logit(0.73)))
     budgets = torch.tensor([2., 2.25, 2.999])
     output = model.predict(torch.zeros(3, model.settings.hidden_size), torch.zeros(3, dtype=torch.bool), budgets)["logits"]
-    rate = torch.nn.functional.softplus(torch.tensor(score, dtype=torch.float64))
+    reference_score = torch.tensor(score, dtype=torch.float64, requires_grad=True)
+    rate = torch.nn.functional.softplus(reference_score)
     expected = 0.73 * -torch.expm1(-rate * (budgets[:, None].double() - torch.tensor([1., 0.])))
     torch.testing.assert_close(output.sigmoid().double(), expected, atol=2e-7, rtol=2e-5)
+    actual_gradient = torch.autograd.grad(output.sum(), model.discovery.bias)[0].squeeze()
+    expected_gradient = torch.autograd.grad(torch.logit(expected).sum(), reference_score)[0]
+    torch.testing.assert_close(actual_gradient.double(), expected_gradient, atol=2e-6, rtol=2e-5)
 
 
 @pytest.mark.parametrize("oracle", [False, True])
@@ -333,7 +337,7 @@ def test_continuous_de_has_no_integer_budget_jump(oracle: bool, critic_settings:
     torch.testing.assert_close(probabilities[2], probabilities[1], atol=1e-4, rtol=0)
 
 
-def test_near_endpoint_oracle_supervises_first_execution_knot(critic_settings: Callable[[str], CriticConfig]) -> None:
+def test_near_endpoint_oracle_supervises_one_block_execution(critic_settings: Callable[[str], CriticConfig]) -> None:
     """Fractional times teach epsilon1 before the final token, with no discovery gradient."""
     model = DECritic(critic_settings("de-critic"))
     hidden = torch.zeros(1, model.settings.hidden_size)
@@ -344,9 +348,31 @@ def test_near_endpoint_oracle_supervises_first_execution_knot(critic_settings: C
     assert model.discovery.bias.grad is not None and model.discovery.bias.grad.count_nonzero() == 0
 
 
+def test_discovery_interval_stability_at_zero_and_series_boundary(
+    critic_settings: Callable[[str], CriticConfig],
+) -> None:
+    """Check values and derivatives against numerical integration where direct exponential formulas cancel."""
+    model = DECritic(critic_settings("de-critic"))
+    rate_width = torch.tensor([0., 1e-8, 0.09999, 0.1, 0.10001, 1., 10.], requires_grad=True)
+    actual_log_mass, actual_mean = model._compute_discovery_interval_terms(rate_width)
+    reference_rate_width = rate_width.detach().double().requires_grad_(True)
+    nodes, weights = np.polynomial.legendre.leggauss(32)
+    positions = torch.tensor((nodes + 1) / 2, dtype=torch.float64)
+    integration_weights = torch.tensor(weights / 2, dtype=torch.float64)
+    density = torch.exp(-reference_rate_width[:, None] * (1 - positions))
+    mass = (density * integration_weights).sum(-1)
+    expected_mean = (density * positions * integration_weights).sum(-1) / mass
+    for actual, expected in ((actual_log_mass, mass.log()), (actual_mean, expected_mean)):
+        torch.testing.assert_close(actual.double(), expected, atol=2e-6, rtol=2e-5)
+        actual_gradient = torch.autograd.grad(actual.sum(), rate_width, retain_graph=True)[0]
+        expected_gradient = torch.autograd.grad(expected.sum(), reference_rate_width, retain_graph=True)[0]
+        assert torch.isfinite(actual_gradient).all()
+        torch.testing.assert_close(actual_gradient.double(), expected_gradient, atol=2e-5, rtol=2e-4)
+
+
 @pytest.mark.parametrize("variant", ["de-critic", "de-residual-critic"])
 def test_discrete_de_weights_are_rejected(variant: str, critic_settings: Callable[[str], CriticConfig], tmp_path: Path) -> None:
-    """Old execution heads omit the zero-time knot; reject their shape before changing any weights."""
+    """Old execution heads omit the zero-time execution prediction; reject their shape before changing any weights."""
     model = create_critic(critic_settings(variant), True)
     model.save(tmp_path / "old")
     weights = load_file(tmp_path / "old" / MODEL_FILENAME)
