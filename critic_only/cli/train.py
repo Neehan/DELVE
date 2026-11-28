@@ -25,6 +25,7 @@ from critic_only.constants import (
     TRAINING_MODES, DEFAULT_TRAINING_MODE, DEFAULT_LORA_RANK, DEFAULT_LORA_ALPHA,
     DEFAULT_TOKEN_BATCH_SIZE, DEFAULT_TOKEN_ACCUMULATION_STEPS, DEFAULT_TRAINABLE_LAYERS,
     DEFAULT_FINETUNING_LEARNING_RATE, DEFAULT_TRAINING_LOADER_WORKERS, DEFAULT_CPU_LOADER_WORKERS, DEFAULT_CHECKPOINT_STEPS,
+    DEFAULT_CHECKPOINT_LIMIT,
 )
 from critic_only.data.critic_input_processor import select_training_problems, select_unaided_examples, selection_fraction
 from critic_only.data.critic_batcher import CriticBatcher
@@ -149,6 +150,8 @@ def training_arguments(args: argparse.Namespace) -> TrainingArguments:
                              warmup_steps=DEFAULT_WARMUP_RATIO, weight_decay=DEFAULT_WEIGHT_DECAY,
                              eval_strategy="steps", save_strategy="steps", eval_steps=args.checkpoint_steps,
                              save_steps=args.checkpoint_steps, load_best_model_at_end=True,
+                             # HF keeps the best and latest checkpoints; older metrics remain in trainer_state.json.
+                             save_total_limit=DEFAULT_CHECKPOINT_LIMIT,
                              metric_for_best_model="terminal_nll", greater_is_better=False,
                              logging_strategy="steps", logging_steps=args.logging_steps, logging_first_step=True,
                              disable_tqdm=True, report_to="none", seed=args.seed, data_seed=args.seed,

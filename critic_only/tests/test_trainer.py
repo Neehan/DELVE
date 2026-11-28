@@ -11,9 +11,11 @@ import pytest
 import torch
 from torch import nn
 from datasets import Dataset
+from safetensors.torch import load_file
 from transformers import PreTrainedTokenizerFast, TrainerCallback, TrainingArguments, set_seed
 from transformers.trainer_pt_utils import find_batch_size
 
+from critic_only.constants import DEFAULT_CHECKPOINT_LIMIT
 from critic_only.data.critic_batcher import CriticBatcher
 from critic_only.eval.metrics import compute_metrics
 from critic_only.models.base_critic import BaseCritic
@@ -44,6 +46,7 @@ def make_trainer(directory: Path, settings: CriticConfig, tokenizer: PreTrainedT
                              per_device_eval_batch_size=1, gradient_accumulation_steps=2, learning_rate=1e-3,
                              use_cpu=True, optim="adamw_torch", eval_strategy="steps", eval_steps=2,
                              save_strategy="steps", save_steps=2, load_best_model_at_end=True,
+                             save_total_limit=DEFAULT_CHECKPOINT_LIMIT,
                              logging_steps=1, disable_tqdm=True,
                              metric_for_best_model="terminal_nll", greater_is_better=False, seed=17,
                              remove_unused_columns=False, label_names=["labels"], report_to="none")
@@ -76,6 +79,37 @@ def test_training_resume(variant: str, mode: str, critic_settings: Callable[[str
     resumed.save_model(str(tmp_path / "best"))
     assert (tmp_path / "best" / "critic.safetensors").is_file()
     assert "eval_terminal_nll" in resumed.evaluate()
+
+
+def test_checkpoint_rotation_preserves_best_resume_and_metrics(
+    critic_settings: Callable[[str], CriticConfig], tokenizer: PreTrainedTokenizerFast,
+    reference_token_rows: list[dict[str, Any]], tmp_path: Path,
+) -> None:
+    """Keep an early best and the latest resumable checkpoint while retaining every validation record."""
+    settings = critic_settings("ppo-oracle-critic").model_copy(update={"training_mode": "head"})
+    full = make_trainer(tmp_path / "full", settings, tokenizer, reference_token_rows, [])
+    interrupted = make_trainer(tmp_path / "resumed", settings, tokenizer, reference_token_rows, [InterruptTraining()])
+    resumed = make_trainer(tmp_path / "resumed", settings, tokenizer, reference_token_rows, [])
+    for trainer, scores in ((full, [0.1, 0.2, 0.3, 0.4]), (interrupted, [0.1, 0.2]), (resumed, [0.3, 0.4])):
+        trainer.args.eval_steps = trainer.args.save_steps = 1
+        trainer.compute_metrics = Mock(side_effect=[{"terminal_nll": score} for score in scores])
+    full.train()
+    interrupted.train()
+    resumed.train(resume_from_checkpoint=str(tmp_path / "resumed/checkpoint-2"))
+    for trainer in (full, resumed):
+        assert trainer.args.output_dir is not None and trainer.state.best_model_checkpoint is not None
+        directory = Path(trainer.args.output_dir)
+        assert {path.name for path in directory.glob("checkpoint-*")} == {"checkpoint-1", "checkpoint-4"}
+        assert Path(trainer.state.best_model_checkpoint).name == "checkpoint-1"
+        for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth", "trainer_state.json"):
+            assert (directory / "checkpoint-4" / name).is_file()
+        assert [row["step"] for row in trainer.state.log_history if "eval_terminal_nll" in row] == [1, 2, 3, 4]
+    assert full.model is not None and resumed.model is not None
+    for name, parameter in resumed.model.named_parameters():
+        torch.testing.assert_close(parameter, dict(full.model.named_parameters())[name], rtol=0, atol=0)
+    full_latest = load_file(tmp_path / "full/checkpoint-4/critic.safetensors")
+    for name, parameter in load_file(tmp_path / "resumed/checkpoint-4/critic.safetensors").items():
+        torch.testing.assert_close(parameter, full_latest[name], rtol=0, atol=0)
 
 
 def test_metrics_persist_before_checkpoint(critic_settings: Callable[[str], CriticConfig], tokenizer: PreTrainedTokenizerFast,
