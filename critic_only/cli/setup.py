@@ -5,6 +5,7 @@ Download outputs temporarily and retain processed trajectory shards, or reuse th
 
 import argparse
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -22,6 +23,8 @@ from critic_only.data.critic_input_processor import CriticInputProcessor
 from critic_only.data.tokenizer import PrefixTokenizer
 from critic_only.data.storage import CriticInputStorage
 from critic_only.data.prepared_input_publisher import PreparedInputPublisher
+from critic_only.data.seed_cache_extension import SeedCacheExtension
+from critic_only.data.seed_selection import validate_seeds
 from discovery_execution.processing.checkpoint_reconstructor import CheckpointReconstructor
 from discovery_execution.processing.storage import read_manifest, write_json_atomic, write_parquet_atomic, file_digest
 
@@ -30,12 +33,12 @@ from discovery_execution.harness.constants import (
     SUPPORTED_MODELS, MAX_BLOCKS,
 )
 from discovery_execution.processing.constants import (PROCESSED_DIRECTORY, TRAIN_PROBLEMS, CHECKPOINT_INTERVAL_TOKENS,
-    CHECKPOINT_RECONSTRUCTION, MANIFEST_FILENAME)
+    CHECKPOINT_RECONSTRUCTION, MANIFEST_FILENAME, SPLIT_FILENAME)
 from discovery_execution.processing.trajectory_processor import TrajectoryProcessor
 from discovery_execution.processing.problem_splits import ProblemSplits
 
 
-def download_outputs(repository: str, revision: str, solver: str, directory: Path) -> tuple[Path, str]:
+def download_outputs(repository: str, revision: str, solver: str, directory: Path, seeds: tuple[int, ...]) -> tuple[Path, str]:
     """Download one solver's published Parquet banks at a fixed Hugging Face commit.
 
     Args:
@@ -43,6 +46,7 @@ def download_outputs(repository: str, revision: str, solver: str, directory: Pat
         revision: Requested repository revision, resolved to an immutable commit before downloading.
         solver: Solver identifier used in the output directory structure.
         directory: Setup-owned temporary directory; avoids retaining another copy in the shared HF cache.
+        seeds: Only these sampling seeds are downloaded.
 
     Returns:
         tuple[Path, str]: Local snapshot directory and its repository@commit identifier.
@@ -50,7 +54,7 @@ def download_outputs(repository: str, revision: str, solver: str, directory: Pat
     resolved = HfApi().dataset_info(repository, revision=revision).sha
     if resolved is None:
         raise ValueError("HF output revision could not be resolved")
-    patterns = [f"*/*/{solver}/{arm}/seed_{seed}.parquet" for arm in CRITIC_TRAJECTORY_ARMS for seed in TRAJECTORY_SEEDS]
+    patterns = [f"*/*/{solver}/{arm}/seed_{seed}.parquet" for arm in CRITIC_TRAJECTORY_ARMS for seed in seeds]
     root = Path(snapshot_download(repository, repo_type="dataset", revision=resolved, allow_patterns=patterns, local_dir=directory))
     return root, f"{repository}@{resolved}"
 
@@ -65,7 +69,11 @@ def parse_arguments() -> argparse.Namespace:
     source = parser.add_mutually_exclusive_group(required=False)
     source.add_argument("--outputs-directory", type=Path)
     source.add_argument("--outputs-repo")
-    parser.add_argument("--reprocess", action="store_true", help="reuse packed trajectories and splits; replace derived checkpoints and token caches after validation")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--extend-seeds", action="store_true", help="append new seed caches from an outputs source; retain existing tokens and splits")
+    mode.add_argument("--reprocess", action="store_true", help="reuse packed trajectories and splits; replace derived checkpoints and token caches after validation")
+    parser.add_argument("--trajectory-seeds", type=int, nargs="+",
+                        help="seeds to cache; initially 0–7; with --extend-seeds specify the enlarged set; training selection is separate")
     parser.add_argument("--revision", help="required HF outputs revision; omit for local files")
     parser.add_argument("--datasets-directory", type=Path, default=DATASETS_DIRECTORY)
     parser.add_argument("--destination", type=Path, default=PROCESSED_DIRECTORY)
@@ -89,12 +97,57 @@ def parse_arguments() -> argparse.Namespace:
     if not args.reprocess and not args.datasets_directory.is_dir():
         parser.error("datasets directory does not exist")
     exists = (args.destination / args.solver_model / MANIFEST_FILENAME).is_file()
-    if args.reprocess and not exists:
-        parser.error("--reprocess requires an existing processed model manifest")
-    if not args.reprocess and (args.destination / args.solver_model).exists():
-        parser.error("processed model directory already exists; use --reprocess")
+    if (args.reprocess or args.extend_seeds) and not exists:
+        parser.error("--reprocess/--extend-seeds requires an existing processed model manifest")
+    if not (args.reprocess or args.extend_seeds) and (args.destination / args.solver_model).exists():
+        parser.error("processed model directory already exists; use --reprocess or --extend-seeds")
+    configure_cached_seeds(args)
     return args
 
+
+
+def configure_cached_seeds(args: argparse.Namespace) -> None:
+    """Resolve args.trajectory_seeds; reprocessing retains the saved set and extension only adds seeds."""
+    saved = None
+    if args.reprocess or args.extend_seeds:
+        saved = read_manifest(args.destination / args.solver_model)["tokenization"]
+    requested = args.trajectory_seeds
+    if requested is None:
+        if args.extend_seeds:
+            raise ValueError("--extend-seeds requires --trajectory-seeds")
+        requested = saved["settings"]["trajectory_seeds"] if saved is not None else TRAJECTORY_SEEDS
+    args.trajectory_seeds = validate_seeds(requested)
+    if saved is not None:
+        previous = set(saved["settings"]["trajectory_seeds"])
+        selected = set(args.trajectory_seeds)
+        if args.reprocess and selected != previous:
+            raise ValueError("--reprocess retains cached seeds; use --extend-seeds to add new ones")
+        if args.extend_seeds and (not saved["complete"] or not previous < selected):
+            raise ValueError("extension requires a complete cache and a strict superset of its seeds")
+
+
+def extend_cached_seeds(args: argparse.Namespace, settings: dict[str, Any]) -> None:
+    """Prepare only newly requested seeds in isolation, then append them to args.destination.
+
+    settings retains the original model revision, prompts and budgets. Existing problem splits are copied for preparation and checked again before publication. Returns None; errors leave the shared manifest unchanged.
+    """
+    directory = args.destination / args.solver_model
+    extension = SeedCacheExtension(directory)
+    previous = extension.original["tokenization"]["settings"]["trajectory_seeds"]
+    new_seeds = tuple(sorted(set(args.trajectory_seeds) - set(previous)))
+    with TemporaryDirectory(dir=args.destination) as temporary:
+        root = Path(temporary)
+        processed = root / "processed"
+        processed.mkdir()
+        copyfile(args.destination / SPLIT_FILENAME, processed / SPLIT_FILENAME)
+        splits = ProblemSplits(args.datasets_directory, processed, TRAIN_PROBLEMS)
+        source, revision = args.outputs_directory, None
+        if args.outputs_repo:
+            source, revision = download_outputs(args.outputs_repo, args.revision, args.solver_model, root / "download", new_seeds)
+        prepared = processed / args.solver_model
+        TrajectoryProcessor(source, prepared, args.solver_model, splits).compile_trajectories(revision, new_seeds, CRITIC_TRAJECTORY_ARMS)
+        prepare_critic_inputs(prepared, {**settings, "trajectory_seeds": list(new_seeds)})
+        extension.publish(prepared)
 
 
 def tokenization_settings(args: argparse.Namespace) -> dict[str, Any]:
@@ -107,10 +160,14 @@ def tokenization_settings(args: argparse.Namespace) -> dict[str, Any]:
         dict[str, Any]: Pinned model revision, input dimension, prompts, and tokenization limits.
     """
     model = SUPPORTED_MODELS[args.solver_model]
-    if args.reprocess:
+    if args.reprocess or args.extend_seeds:
         saved = read_manifest(args.destination / args.solver_model)["tokenization"]["settings"]
         if saved["model"] != model:
             raise ValueError("saved tokenizer model differs from the requested solver")
+        if args.extend_seeds:
+            if saved["target"] != CRITIC_TARGET or saved["grading_rule"] != GRADING_RULE:
+                raise ValueError("cached objective or grading rule changed; reprocess before extending")
+            return {**saved, "trajectory_seeds": args.trajectory_seeds}
         revision = saved["revision"]
     else:
         revision = HfApi().model_info(model).sha
@@ -124,7 +181,7 @@ def tokenization_settings(args: argparse.Namespace) -> dict[str, Any]:
             "checkpoint_reconstruction": CHECKPOINT_RECONSTRUCTION,
             "horizon": args.horizon, "max_length": args.max_length,
             "target": CRITIC_TARGET, "grading_rule": GRADING_RULE,
-            "prefix_blocks": INPUT_PREFIX_BLOCKS, "trajectory_seeds": list(TRAJECTORY_SEEDS),
+            "prefix_blocks": INPUT_PREFIX_BLOCKS, "trajectory_seeds": args.trajectory_seeds,
             "critic_prompt": CRITIC_PROMPT_PATH.read_text().strip(),
             "reference_prompt": REFERENCE_PROMPT_PATH.read_text().strip()}
 
@@ -141,7 +198,8 @@ def prepare_critic_inputs(directory: Path, settings: dict[str, Any]) -> None:
     """
     tokenizer = AutoTokenizer.from_pretrained(settings["model"], revision=settings["revision"], padding_side="right")
     checkpoints = CheckpointReconstructor(tokenizer, settings["checkpoint_interval_tokens"])
-    processor = CriticInputProcessor(PreparationConfig(source_directory=directory, horizon=settings["horizon"]), checkpoints)
+    processor = CriticInputProcessor(PreparationConfig(source_directory=directory, horizon=settings["horizon"],
+        trajectory_seeds=tuple(settings["trajectory_seeds"])), checkpoints)
     formatter = PrefixTokenizer(tokenizer)
     with TemporaryDirectory(dir=directory) as temporary:
         examples = Dataset.from_generator(processor.iter_inputs, cache_dir=temporary)
@@ -181,7 +239,7 @@ def save_analysis_checkpoints(staging: Path, rows: list[dict[str, Any]], setting
     path.rename(named)
     manifest["analysis_checkpoints"] = {"path": named.name, "sha256": digest,
         "interval_tokens": settings["checkpoint_interval_tokens"], "reconstruction": settings["checkpoint_reconstruction"],
-        "tokenizer_model": settings["model"], "tokenizer_revision": settings["revision"], "trajectory_seeds": list(TRAJECTORY_SEEDS)}
+        "tokenizer_model": settings["model"], "tokenizer_revision": settings["revision"], "trajectory_seeds": settings["trajectory_seeds"]}
     write_json_atomic(staging / MANIFEST_FILENAME, manifest)
 
 
@@ -196,6 +254,10 @@ def main() -> None:
     args = parse_arguments()
     settings = tokenization_settings(args)
     directory = args.destination / args.solver_model
+    if args.extend_seeds:
+        extend_cached_seeds(args, settings)
+        print(f"Extended trajectory and token cache: {directory}", flush=True)
+        return
     if not args.reprocess:
         splits = ProblemSplits(args.datasets_directory, args.destination, TRAIN_PROBLEMS)
         args.destination.mkdir(parents=True, exist_ok=True)
@@ -203,9 +265,9 @@ def main() -> None:
         with TemporaryDirectory(dir=args.destination) as temporary:
             source, revision = args.outputs_directory, None
             if args.outputs_repo:
-                source, revision = download_outputs(args.outputs_repo, args.revision, args.solver_model, Path(temporary))
+                source, revision = download_outputs(args.outputs_repo, args.revision, args.solver_model, Path(temporary), tuple(args.trajectory_seeds))
             processor = TrajectoryProcessor(source, directory, args.solver_model, splits)
-            processor.compile_trajectories(revision, TRAJECTORY_SEEDS, CRITIC_TRAJECTORY_ARMS)
+            processor.compile_trajectories(revision, tuple(args.trajectory_seeds), CRITIC_TRAJECTORY_ARMS)
         # Pin the tokenizer before reconstruction so a failed first preparation can be retried with --reprocess.
         manifest = read_manifest(directory)
         manifest["tokenization"] = {"settings": settings, "complete": False, "shards": {}}

@@ -23,7 +23,7 @@ from discovery_execution.processing.constants import SPLITS
 from critic_only.data.critic_batcher import CriticBatcher
 from critic_only.data.storage import CriticInputStorage
 from critic_only.data.dataset_loader import load_critic_splits, input_signature
-from critic_only.data.critic_input_processor import select_unaided_examples
+from critic_only.data.seed_selection import select_evaluation_seeds
 from critic_only.eval.metrics import evaluation_report
 from critic_only.models.loader import create_critic
 from critic_only.models.models import CriticConfig
@@ -83,7 +83,7 @@ def main() -> None:
     datasets, cache = load_critic_splits(args.data, (args.split,))
     if input_signature(cache) != settings.data_signature:
         raise ValueError("evaluation inputs differ from training")
-    dataset = select_unaided_examples(datasets[args.split])
+    dataset = select_evaluation_seeds(datasets[args.split])
     model = create_critic(settings, args.cpu)
     model.load_from_weights(args.checkpoint)
     training = TrainingArguments(output_dir=str(args.destination), use_cpu=args.cpu, bf16=not args.cpu,

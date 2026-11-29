@@ -24,7 +24,7 @@ from transformers import PreTrainedTokenizerFast
 from critic_only.data.critic_batcher import CriticBatcher
 from critic_only.models.loader import create_critic
 from discovery_execution.audit.constants import GRADING_RULE
-from critic_only.constants import CRITIC_TARGET
+from critic_only.constants import CRITIC_TARGET, TRAJECTORY_SEEDS
 from discovery_execution.harness.constants import OUTPUT_TOKENS_PER_BLOCK
 from discovery_execution.processing.constants import CHECKPOINT_INTERVAL_TOKENS
 from critic_only.cli import evaluate, setup, train
@@ -105,8 +105,10 @@ def save_token_inputs(root: Path, settings: CriticConfig, rows: list[dict[str, A
     """Publish token splits with matching checksums and model settings."""
     checksums = {}
     for split in ("train", "validation", "test"):
-        values = [{**row, "problem_key": f"{split}-{index}", "prefix_id": f"{split}-{index}-{oracle}", "oracle": oracle}
-                  for index, row in enumerate(rows) for oracle in ((False, True) if split == "train" else (False,))]
+        values = [{**row, "problem_key": f"{split}-{index}", "prefix_id": f"{split}-{index}-{oracle}-{seed}", "oracle": oracle,
+                   "branch": {**row["branch"], "seed": seed}}
+                  for index, row in enumerate(rows) for oracle in ((False, True) if split == "train" else (False,))
+                  for seed in ((0,) if split == "train" else TRAJECTORY_SEEDS)]
         path = root / split / "critic_only" / "tokenized" / "part-00000.parquet"
         write_parquet_atomic(path, pa.Table.from_pylist(values))
         checksums[str(path.relative_to(root))] = file_digest(path)
@@ -130,9 +132,12 @@ def test_train_and_evaluate_cli(variant: str, fraction: float, mode: str, critic
     trainer_factory = Mock(wraps=train.get_critic_trainer(variant))
     monkeypatch.setattr(train, "get_critic_trainer", Mock(return_value=trainer_factory))
     monkeypatch.setattr("sys.argv", ["train", "--data", str(root), "--output", str(output), "--variant", variant,
-        "--training-mode", mode, "--accumulation-steps", "1", "--hidden-size", "16", "--batch-size", "2", "--training-problem-fraction", str(fraction), "--cpu"])
+        "--training-mode", mode, "--accumulation-steps", "1", "--hidden-size", "16", "--batch-size", "2", "--training-problem-fraction", str(fraction), "--unaided-seeds", "0", "--oracle-seeds", "0", "--cpu"])
     train.main()
     selected = trainer_factory.call_args.kwargs["train_dataset"]
+    record = json.loads((output / "training.json").read_text())
+    assert record["selected_prefix_ids"]["train"] == list(selected["prefix_id"])
+    assert record["options"]["unaided_seeds"] == record["options"]["oracle_seeds"] == [0]
     assert len(set(selected["problem_key"])) == int(2 * fraction)
     assert any(selected["oracle"]) == (variant != "ppo-critic")
     state = json.loads((output / "trainer_state.json").read_text())
@@ -144,7 +149,7 @@ def test_train_and_evaluate_cli(variant: str, fraction: float, mode: str, critic
         "--destination", str(report), "--split", "test", "--cpu"])
     evaluate.main()
     predictions = Dataset.from_parquet(str(report / "predictions.parquet"))
-    assert list(predictions["checkpoint_correctness"]) == [row["labels"] for row in reference_token_rows]
+    assert list(predictions["checkpoint_correctness"]) == [row["labels"] for row in reference_token_rows for _ in TRAJECTORY_SEEDS]
     assert "checkpoint_probabilities" in predictions.column_names
     assert "privileged_probability" not in predictions.column_names
     metrics = json.loads((report / "metrics.json").read_text())
@@ -213,6 +218,42 @@ def test_setup_cli(prepared_inputs: CollectionFixture, critic_settings: Callable
     api.model_info.assert_called_once()
     assert snapshot.call_count == int(source_kind == 'hf')
 
+    # Add seed 8 from fresh source files. Existing tokenized seeds must never be encoded again.
+    extra_native = root.parent / "extra-native"
+    for path in prepared_inputs.outputs_directory.rglob("meta.json"):
+        metadata = json.loads(path.read_text())
+        if metadata["seed"] != 0 or metadata["experiment"] not in ("unaided", "oracle-execution"):
+            continue
+        destination = extra_native / path.parent.relative_to(prepared_inputs.outputs_directory).parent / "seed_8"
+        shutil.copytree(path.parent, destination)
+        metadata["seed"] = 8
+        (destination / "meta.json").write_text(json.dumps(metadata))
+    published = root.parent / "extra-published"
+    ParquetTrajectoryExporter(extra_native, published).export_trajectories(None)
+    previous_files = {name: file_digest(root / "tiny" / name)
+                      for name in (*rebuilt["trajectories"], *rebuilt["tokenization"]["shards"])}
+    encoded_seeds = []
+    original_encode = setup.PrefixTokenizer.encode
+    def encode(formatter: Any, row: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+        """Record the seed without changing the formatter's public call signature."""
+        encoded_seeds.append(row["branch"]["seed"])
+        return original_encode(formatter, row, settings)
+    monkeypatch.setattr(setup.PrefixTokenizer, "encode", encode)
+    source_args = ['--outputs-directory', str(published)] if source_kind == 'local' else ['--outputs-repo', 'owner/outputs', '--revision', 'new-output-commit']
+    monkeypatch.setattr("sys.argv", ["setup", *source_args, "--extend-seeds", "--trajectory-seeds", *map(str, range(9)),
+        "--datasets-directory", str(prepared_inputs.datasets_directory), "--destination", str(root), "--solver-model", "tiny"])
+    setup.main()
+    enlarged = json.loads((root / "tiny" / "manifest.json").read_text())
+    assert encoded_seeds == [8] * 4
+    assert enlarged["tokenization"]["settings"]["trajectory_seeds"] == list(range(9))
+    assert all(file_digest(root / "tiny" / name) == digest for name, digest in previous_files.items())
+    assert file_digest(root / "splits.parquet") == split_hash
+    assert len(list((root / "tiny").glob("checkpoints-*.parquet"))) == 1
+    assert enlarged["seed_extensions"][0]["trajectory_seeds"] == [8]
+    api.model_info.assert_called_once()
+    if source_kind == 'hf':
+        assert all('seed_8.parquet' in pattern for pattern in snapshot.call_args.kwargs['allow_patterns'])
+
 
 def test_failed_hf_download_cleans_only_temporary_files(prepared_inputs: CollectionFixture, monkeypatch: pytest.MonkeyPatch) -> None:
     """An interrupted download leaves no processed dataset and does not touch existing local data."""
@@ -278,7 +319,7 @@ def test_pinned_hf_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     download = Mock(return_value=str(tmp_path))
     monkeypatch.setattr(setup, "HfApi", Mock(return_value=api))
     monkeypatch.setattr(setup, "snapshot_download", download)
-    root, revision = setup.download_outputs("owner/outputs", "main", "tiny", tmp_path)
+    root, revision = setup.download_outputs("owner/outputs", "main", "tiny", tmp_path, TRAJECTORY_SEEDS)
     assert root == tmp_path and revision == "owner/outputs@commit"
     assert download.call_args.kwargs["revision"] == "commit"
     assert download.call_args.kwargs['local_dir'] == tmp_path
@@ -301,7 +342,7 @@ def test_random_head_finetune_and_resume(mode: str, critic_settings: Callable[[s
     tokenizer.save_pretrained(root / "critic_only" / "tokenizer")
     command = ["train", "--data", str(root), "--output", str(output), "--variant", "ppo-oracle-critic",
         "--training-mode", mode, "--trainable-layers", "1", "--hidden-size", "16",
-        "--batch-size", "2", "--accumulation-steps", "1", "--checkpoint-steps", "1", "--cpu"]
+        "--batch-size", "2", "--accumulation-steps", "1", "--checkpoint-steps", "1", "--unaided-seeds", "0", "--oracle-seeds", "0", "--cpu"]
     monkeypatch.setattr("sys.argv", command)
     train.main()
     expected = load_file(str(output / "best" / "critic.safetensors"))
@@ -363,7 +404,7 @@ def test_checkpoint_interval_longer_than_run(critic_settings: Callable[[str], Cr
     tokenizer.save_pretrained(root / "critic_only" / "tokenizer")
     monkeypatch.setattr("sys.argv", ["train", "--data", str(root), "--output", str(output),
         "--variant", "ppo-oracle-critic", "--training-mode", "head", "--hidden-size", "16",
-        "--batch-size", "2", "--accumulation-steps", "1", "--checkpoint-steps", "125", "--cpu"])
+        "--batch-size", "2", "--accumulation-steps", "1", "--checkpoint-steps", "125", "--unaided-seeds", "0", "--oracle-seeds", "0", "--cpu"])
     train.main()
     state = json.loads((output / "trainer_state.json").read_text())
     assert state["global_step"] == 2

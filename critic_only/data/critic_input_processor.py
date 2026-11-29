@@ -15,7 +15,7 @@ from discovery_execution.harness.constants import (
     META_FILENAME, OUTPUT_TOKENS_PER_BLOCK, DEFAULT_BLOCKS,
 )
 from discovery_execution.harness.models import Problem, RunState
-from critic_only.constants import DEFAULT_SEED, HASH_SCALE, INPUT_PREFIX_BLOCKS, TRAJECTORY_SEEDS
+from critic_only.constants import DEFAULT_SEED, HASH_SCALE, INPUT_PREFIX_BLOCKS
 from discovery_execution.processing.constants import MANIFEST_FILENAME, SPLIT_FILENAME
 from discovery_execution.processing.checkpoint_reconstructor import CheckpointReconstructor
 from discovery_execution.processing.models import GradedCheckpoint
@@ -46,21 +46,6 @@ def selection_fraction(key: str, seed: int) -> float:
     """
     digest = hashlib.sha256(f"{seed}:{key}".encode()).digest()
     return int.from_bytes(digest) / HASH_SCALE
-
-
-def select_unaided_examples(dataset: Dataset) -> Dataset:
-    """Keep only trajectories where the solver received no oracle sketch.
-
-    Args:
-        dataset: Example dataset containing an oracle boolean column.
-
-    Returns:
-        Dataset: Rows without solver-visible sketch injections; raises when no unaided rows remain.
-    """
-    selected = dataset.select([index for index, oracle in enumerate(dataset["oracle"]) if not oracle])
-    if not len(selected):
-        raise ValueError("no unaided histories available")
-    return selected
 
 
 def select_training_problems(dataset: Dataset, fraction: float) -> Dataset:
@@ -123,12 +108,12 @@ class CriticInputProcessor:
         self.problems: dict[str, Problem] = {}
 
     def iter_inputs(self) -> Iterator[dict[str, Any]]:
-        """Yield individual histories for seeds 0–7; duplicate problem/condition/seed identities raise an error."""
+        """Yield configured seeds; reject duplicate problem/condition/seed identities."""
         self.checkpoint_rows.clear()
         identities = set()
         for name, text in zip(self.dataset["trajectory_id"], self.dataset["metadata"]):
             metadata = json.loads(text)
-            if not is_input_trajectory(metadata, DEFAULT_BLOCKS) or metadata["seed"] not in TRAJECTORY_SEEDS:
+            if not is_input_trajectory(metadata, DEFAULT_BLOCKS) or metadata["seed"] not in self.config.trajectory_seeds:
                 continue
             identity = tuple(metadata[key] for key in ("competition", "year", "problem_id", "model", "experiment", "seed"))
             if identity in identities:
