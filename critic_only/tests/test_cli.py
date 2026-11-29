@@ -10,10 +10,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, local
-from typing import Any, Iterator
+from typing import Any, Iterator, cast
 from unittest.mock import Mock
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 import zstandard
@@ -168,91 +169,171 @@ def test_bad_training_fraction_fails_early(fraction: str, monkeypatch: pytest.Mo
     loader.assert_not_called()
 
 
-@pytest.mark.parametrize('source_kind', ['local', 'hf'])
-def test_setup_cli(prepared_inputs: CollectionFixture, critic_settings: Callable[[str], CriticConfig],
-    tokenizer: PreTrainedTokenizerFast, monkeypatch: pytest.MonkeyPatch, temporary_dataset_lifetimes: None, source_kind: str) -> None:
-    """Setup retains processed/token shards, cleans only owned downloads, and reprocesses without downloading."""
+@pytest.fixture
+def setup_command(prepared_inputs: CollectionFixture, critic_settings: Callable[[str], CriticConfig],
+    tokenizer: PreTrainedTokenizerFast, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list[str]]:
+    """Provide a local setup command using real exported trajectories and a tiny pinned tokenizer."""
     settings = critic_settings("ppo-critic")
     tokenizer.save_pretrained(settings.model)
     root = prepared_inputs.destination.parent / "processed"
-    published = prepared_inputs.destination.parent / "published"
+    published = root.parent / "published"
     ParquetTrajectoryExporter(prepared_inputs.outputs_directory, published).export_trajectories(None)
-    original_exports = {path: file_digest(path) for path in published.rglob('*.parquet')}
-    api = Mock(); api.model_info.return_value.sha = "local"; api.dataset_info.return_value.sha = 'output-commit'
-    def download(repository: str, **kwargs: Any) -> str:
-        """Populate the requested temporary directory with real exported fixture files."""
-        assert repository == 'owner/outputs'
-        shutil.copytree(published, kwargs['local_dir'], dirs_exist_ok=True)
-        return str(kwargs['local_dir'])
-    snapshot = Mock(side_effect=download)
-    monkeypatch.setattr(setup, 'snapshot_download', snapshot)
+    api = Mock()
+    api.model_info.return_value.sha = "local"
     monkeypatch.setattr(setup, "HfApi", Mock(return_value=api))
     monkeypatch.setattr(setup, "TRAIN_PROBLEMS", 1)
     monkeypatch.setattr(setup, "CHECKPOINT_INTERVAL_TOKENS", OUTPUT_TOKENS_PER_BLOCK)
     monkeypatch.setattr(setup, "SUPPORTED_MODELS", {"tiny": settings.model})
-    source_args = ['--outputs-directory', str(published)] if source_kind == 'local' else ['--outputs-repo', 'owner/outputs', '--revision', 'main']
-    monkeypatch.setattr("sys.argv", ["setup", *source_args,
-        "--datasets-directory", str(prepared_inputs.datasets_directory), "--destination", str(root), "--solver-model", "tiny", "--horizon", "3", "--max-length", "256"])
+    command = ["setup", "--outputs-directory", str(published),
+        "--datasets-directory", str(prepared_inputs.datasets_directory), "--destination", str(root),
+        "--solver-model", "tiny", "--horizon", "3", "--max-length", "256"]
+    return root, command
+
+
+@pytest.mark.parametrize("source_kind", ["local", "hf"])
+def test_setup_cli(setup_command: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch,
+                   temporary_dataset_lifetimes: None, source_kind: str) -> None:
+    """Repeat the same command without modifying existing inputs, splits or user-owned exports."""
+    root, command = setup_command
+    published = Path(command[2])
+    original_exports = {path: file_digest(path) for path in published.rglob("*.parquet")}
+    api = cast(Mock, setup.HfApi())
+    api.dataset_info.return_value.sha = "output-commit"
+
+    def download(repository: str, **kwargs: Any) -> str:
+        """Populate setup's temporary download directory with real fixture exports."""
+        assert repository == "owner/outputs"
+        shutil.copytree(published, kwargs["local_dir"], dirs_exist_ok=True)
+        return str(kwargs["local_dir"])
+
+    snapshot = Mock(side_effect=download)
+    monkeypatch.setattr(setup, "snapshot_download", snapshot)
+    if source_kind == "hf":
+        command[1:3] = ["--outputs-repo", "owner/outputs", "--revision", "main"]
+    monkeypatch.setattr("sys.argv", command)
     setup.main()
-    assert (root / "splits.parquet").is_file()
-    assert (root / "tiny" / "train" / "critic_only" / "tokenized").is_dir()
-    assert not (root / "tiny" / "train" / "critic_only" / "hidden_states").exists()
     manifest = json.loads((root / "tiny" / "manifest.json").read_text())
     assert manifest["tokenization"]["complete"]
-    assert manifest['source_revision'] == ('owner/outputs@output-commit' if source_kind == 'hf' else None)
-    assert snapshot.call_count == int(source_kind == 'hf')
-    if source_kind == 'hf':
-        assert not snapshot.call_args.kwargs['local_dir'].exists()
-    assert all(file_digest(path) == digest for path, digest in original_exports.items())
-    api.model_info.assert_called_once()
-    raw_hashes = manifest["trajectories"]
-    split_hash = file_digest(root / "splits.parquet")
-    monkeypatch.setattr("sys.argv", ["setup", "--reprocess", "--destination", str(root),
-        "--solver-model", "tiny", "--horizon", "3", "--max-length", "256"])
+    assert manifest["source_revision"] == ("owner/outputs@output-commit" if source_kind == "hf" else None)
+    files = {path: file_digest(path) for path in root.rglob("*") if path.is_file()}
+    encode = Mock(side_effect=AssertionError("completed trajectories must not be encoded again"))
+    monkeypatch.setattr(setup.PrefixTokenizer, "encode", encode)
     setup.main()
-    rebuilt = json.loads((root / "tiny" / "manifest.json").read_text())
-    assert rebuilt == manifest
-    assert all(file_digest(root / "tiny" / name) == digest for name, digest in raw_hashes.items())
-    assert file_digest(root / "splits.parquet") == split_hash
+    assert json.loads((root / "tiny" / "manifest.json").read_text()) == manifest
+    assert all(file_digest(path) == digest for path, digest in files.items())
+    assert all(file_digest(path) == digest for path, digest in original_exports.items())
     assert len(list((root / "tiny").glob("checkpoints-*.parquet"))) == 1
+    assert snapshot.call_count == 2 * int(source_kind == "hf")
+    if source_kind == "hf":
+        assert not snapshot.call_args.kwargs["local_dir"].exists()
     api.model_info.assert_called_once()
-    assert snapshot.call_count == int(source_kind == 'hf')
 
-    # Add seed 8 from fresh source files. Existing tokenized seeds must never be encoded again.
-    extra_native = root.parent / "extra-native"
-    for path in prepared_inputs.outputs_directory.rglob("meta.json"):
+
+def extra_seed_exports(config: CollectionFixture) -> Path:
+    """Create four seed-8 trajectories in separate banks for testing partially completed generation."""
+    native = config.destination.parent / "extra-native"
+    for path in config.outputs_directory.rglob("meta.json"):
         metadata = json.loads(path.read_text())
         if metadata["seed"] != 0 or metadata["experiment"] not in ("unaided", "oracle-execution"):
             continue
-        destination = extra_native / path.parent.relative_to(prepared_inputs.outputs_directory).parent / "seed_8"
+        destination = native / path.parent.relative_to(config.outputs_directory).parent / "seed_8"
         shutil.copytree(path.parent, destination)
         metadata["seed"] = 8
         (destination / "meta.json").write_text(json.dumps(metadata))
-    published = root.parent / "extra-published"
-    ParquetTrajectoryExporter(extra_native, published).export_trajectories(None)
-    previous_files = {name: file_digest(root / "tiny" / name)
-                      for name in (*rebuilt["trajectories"], *rebuilt["tokenization"]["shards"])}
-    encoded_seeds = []
-    original_encode = setup.PrefixTokenizer.encode
-    def encode(formatter: Any, row: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
-        """Record the seed without changing the formatter's public call signature."""
-        encoded_seeds.append(row["branch"]["seed"])
-        return original_encode(formatter, row, settings)
-    monkeypatch.setattr(setup.PrefixTokenizer, "encode", encode)
-    source_args = ['--outputs-directory', str(published)] if source_kind == 'local' else ['--outputs-repo', 'owner/outputs', '--revision', 'new-output-commit']
-    monkeypatch.setattr("sys.argv", ["setup", *source_args, "--extend-seeds", "--trajectory-seeds", *map(str, range(9)),
-        "--datasets-directory", str(prepared_inputs.datasets_directory), "--destination", str(root), "--solver-model", "tiny"])
+    published = config.destination.parent / "extra-published"
+    ParquetTrajectoryExporter(native, published).export_trajectories(None)
+    return published
+
+
+def test_setup_appends_partial_seeds(setup_command: tuple[Path, list[str]], prepared_inputs: CollectionFixture,
+    monkeypatch: pytest.MonkeyPatch, temporary_dataset_lifetimes: None) -> None:
+    """Add one trajectory, then the rest of the same seed, without reconstructing any completed row."""
+    root, command = setup_command
+    monkeypatch.setattr("sys.argv", command)
     setup.main()
-    enlarged = json.loads((root / "tiny" / "manifest.json").read_text())
-    assert encoded_seeds == [8] * 4
-    assert enlarged["tokenization"]["settings"]["trajectory_seeds"] == list(range(9))
-    assert all(file_digest(root / "tiny" / name) == digest for name, digest in previous_files.items())
+    manifest = json.loads((root / "tiny" / "manifest.json").read_text())
+    hashes = {name: file_digest(root / "tiny" / name) for name in (*manifest["trajectories"], *manifest["tokenization"]["shards"])}
+    split_hash = file_digest(root / "splits.parquet")
+    published = extra_seed_exports(prepared_inputs)
+    partial = root.parent / "partial"
+    command[2] = str(partial)
+    banks = sorted(published.rglob("*.parquet"))
+    encoded_ids = []
+    original_encode = setup.PrefixTokenizer.encode
+
+    def encode(formatter: Any, row: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+        """Track encoding calls while exercising the real formatter."""
+        encoded_ids.append(row["branch"]["path"])
+        return original_encode(formatter, row, settings)
+
+    monkeypatch.setattr(setup.PrefixTokenizer, "encode", encode)
+    for available in (banks[:1], banks[1:]):
+        for bank in available:
+            destination = partial / bank.relative_to(published)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(bank, destination)
+        setup.main()
+    assert len(encoded_ids) == len(set(encoded_ids)) == 4
+    assert all(name.endswith("seed_8") for name in encoded_ids)
+    assert all(file_digest(root / "tiny" / name) == digest for name, digest in hashes.items())
     assert file_digest(root / "splits.parquet") == split_hash
-    assert len(list((root / "tiny").glob("checkpoints-*.parquet"))) == 1
-    assert enlarged["seed_extensions"][0]["trajectory_seeds"] == [8]
-    api.model_info.assert_called_once()
-    if source_kind == 'hf':
-        assert all('seed_8.parquet' in pattern for pattern in snapshot.call_args.kwargs['allow_patterns'])
+    enlarged = json.loads((root / "tiny" / "manifest.json").read_text())
+    assert enlarged["tokenization"]["settings"] == manifest["tokenization"]["settings"]
+    checkpoints = pq.read_table(root / "tiny" / enlarged["analysis_checkpoints"]["path"])
+    assert len(checkpoints) == len(set(checkpoints["trajectory_id"].to_pylist())) == 36
+    setup.main()
+    assert len(encoded_ids) == 4
+    assert json.loads((root / "tiny" / "manifest.json").read_text()) == enlarged
+
+
+def test_setup_retries_failed_append(setup_command: tuple[Path, list[str]], prepared_inputs: CollectionFixture,
+                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tokenization failure retains completed inputs; the same command finishes only the missing rows."""
+    root, command = setup_command
+    monkeypatch.setattr("sys.argv", command)
+    setup.main()
+    original = json.loads((root / "tiny" / "manifest.json").read_text())
+    command[2] = str(extra_seed_exports(prepared_inputs))
+    with monkeypatch.context() as failure:
+        failure.setattr(setup.PrefixTokenizer, "encode", Mock(side_effect=RuntimeError("interrupted")))
+        with pytest.raises(RuntimeError, match="interrupted"):
+            setup.main()
+    partial = json.loads((root / "tiny" / "manifest.json").read_text())
+    assert partial["tokenization"] == original["tokenization"]
+    assert partial["analysis_checkpoints"] == original["analysis_checkpoints"]
+    assert all(file_digest(root / "tiny" / name) == digest for name, digest in original["tokenization"]["shards"].items())
+    setup.main()
+    completed = json.loads((root / "tiny" / "manifest.json").read_text())
+    assert completed["trajectories"] == partial["trajectories"]
+    checkpoints = pq.read_table(root / "tiny" / completed["analysis_checkpoints"]["path"])
+    assert len(checkpoints) == len(set(checkpoints["trajectory_id"].to_pylist())) == 36
+
+
+@pytest.mark.parametrize("change", ["settings", "audit", "reference"])
+def test_setup_rejects_changed_inputs(setup_command: tuple[Path, list[str]], prepared_inputs: CollectionFixture,
+                                     monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    """Changed encoding, labels or reference solutions must fail without publishing mixed datasets."""
+    root, command = setup_command
+    monkeypatch.setattr("sys.argv", command)
+    setup.main()
+    if change == "settings":
+        command[-1] = "128"
+    elif change == "audit":
+        bank = next(Path(command[2]).glob("**/unaided-3x/seed_0.parquet"))
+        table = pq.read_table(bank)
+        rows = table.to_pylist()
+        audit = json.loads(rows[0]["audit"])
+        audit["checkpoints"]["3x"]["correctness"]["score"] = 1
+        rows[0]["audit"] = json.dumps(audit)
+        rows[0]["grades"][-1]["score"] = 1
+        write_parquet_atomic(bank, pa.Table.from_pylist(rows, schema=table.schema))
+    else:
+        path = prepared_inputs.datasets_directory / "aime" / "2025.jsonl"
+        path.write_text(path.read_text().replace("The answer is one.", "A changed solution."))
+    before = {path: file_digest(path) for path in root.rglob("*") if path.is_file()}
+    with pytest.raises(ValueError, match="changed"):
+        setup.main()
+    assert {path: file_digest(path) for path in root.rglob("*") if path.is_file()} == before
 
 
 def test_failed_hf_download_cleans_only_temporary_files(prepared_inputs: CollectionFixture, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -319,7 +400,7 @@ def test_pinned_hf_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     download = Mock(return_value=str(tmp_path))
     monkeypatch.setattr(setup, "HfApi", Mock(return_value=api))
     monkeypatch.setattr(setup, "snapshot_download", download)
-    root, revision = setup.download_outputs("owner/outputs", "main", "tiny", tmp_path, TRAJECTORY_SEEDS)
+    root, revision = setup.download_outputs("owner/outputs", "main", "tiny", tmp_path)
     assert root == tmp_path and revision == "owner/outputs@commit"
     assert download.call_args.kwargs["revision"] == "commit"
     assert download.call_args.kwargs['local_dir'] == tmp_path
@@ -327,7 +408,7 @@ def test_pinned_hf_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     patterns = download.call_args.kwargs['allow_patterns']
     for arm in setup.CRITIC_TRAJECTORY_ARMS:
         assert any(fnmatch(f'aime/2024/tiny/{arm}/seed_7.parquet', pattern) for pattern in patterns)
-        assert not any(fnmatch(f'aime/2024/tiny/{arm}/seed_8.parquet', pattern) for pattern in patterns)
+        assert any(fnmatch(f'aime/2024/tiny/{arm}/seed_15.parquet', pattern) for pattern in patterns)
     assert not any(fnmatch('aime/2024/tiny/continue-at-1x/source_seed_0/seed_0.parquet', pattern) for pattern in patterns)
 
 

@@ -1,4 +1,4 @@
-"""Publish a validated derived dataset, retaining raw trajectory shards and removing superseded caches."""
+"""Publish new token chunks and an updated checkpoint table without replacing existing inputs."""
 
 from pathlib import Path
 from typing import Any
@@ -8,9 +8,9 @@ from discovery_execution.processing.storage import file_digest, read_manifest, w
 
 
 class PreparedInputPublisher:
-    """Use publish to replace derived files after preparation succeeds in a temporary directory.
+    """Use publish to append prepared inputs after processing succeeds in a temporary directory.
 
-    Content-addressed filenames keep old readers valid until the new manifest is published. Only old manifest-owned derived files are removed; raw trajectories and split assignments are never replaced. Run setup while training readers are stopped.
+    Content-addressed filenames keep old readers valid until the new manifest is published. Only the superseded checkpoint table is removed; existing raw/token chunks and split assignments are retained. Run setup while training readers are stopped.
     """
 
     def __init__(self, directory: Path) -> None:
@@ -18,7 +18,7 @@ class PreparedInputPublisher:
         self.directory = directory
 
     def publish(self, staging: Path) -> None:
-        """Validate staged files, publish their manifest, then remove superseded derived files.
+        """Validate appended files, publish their manifest, then remove the superseded checkpoint table.
 
         Args:
             staging: Fully prepared token/checkpoint files with a manifest referencing the unchanged raw shards.
@@ -33,10 +33,14 @@ class PreparedInputPublisher:
             if file_digest(self.directory / name) != digest:
                 raise ValueError(f"existing derived file changed: {name}")
         for name, digest in current.items():
-            if file_digest(staging / name) != digest:
+            root = self.directory if name in previous else staging
+            if file_digest(root / name) != digest:
                 raise ValueError(f"staged derived file changed: {name}")
         if old["trajectories"] != new["trajectories"] or old["split_sha256"] != new["split_sha256"]:
-            raise ValueError("reprocessing must preserve raw shards and problem splits")
+            raise ValueError("input publication must preserve raw shards and problem splits")
+        old_tokens = old["tokenization"]["shards"] if "tokenization" in old else {}
+        if any(new["tokenization"]["shards"].get(name) != digest for name, digest in old_tokens.items()):
+            raise ValueError("input publication must retain existing token shards")
         files = [path for path in staging.rglob("*") if path.is_file() and path.name != MANIFEST_FILENAME]
         for path in files:
             destination = self.directory / path.relative_to(staging)

@@ -6,7 +6,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from discovery_execution.harness.constants import MAX_BLOCKS
-from critic_only.constants import TRAJECTORY_SEEDS
 
 
 class PreparationConfig(BaseModel):
@@ -15,13 +14,11 @@ class PreparationConfig(BaseModel):
     Fields:
         source_directory: Processed model directory containing full trajectory chunks.
         horizon: Final training checkpoint in analysis blocks; source generation may continue longer.
-        trajectory_seeds: Sampling seeds to prepare, independent of training selection.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     source_directory: Path
     horizon: int = Field(ge=2, le=MAX_BLOCKS)
-    trajectory_seeds: tuple[int, ...] = TRAJECTORY_SEEDS
 
 
 class BranchOutcome(BaseModel):

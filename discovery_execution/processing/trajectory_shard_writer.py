@@ -38,6 +38,9 @@ class TrajectoryShardWriter:
             return
         path = self.directory / f"part-{len(self.checksums):05d}.parquet"
         write_parquet_atomic(path, pa.Table.from_pylist(self.pending))
-        self.checksums[path.name] = file_digest(path)
+        digest = file_digest(path)
+        named = path.with_name(f"{path.stem}-{digest}.parquet")
+        path.rename(named)
+        self.checksums[named.name] = digest
         self.pending.clear()
         self.pending_bytes = 0

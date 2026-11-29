@@ -1,4 +1,4 @@
-"""Verify in-place derived-data replacement preserves raw shards and leaves failures unpublished."""
+"""Verify token appends preserve existing chunks and leave failed preparations unpublished."""
 
 from pathlib import Path
 from typing import Any
@@ -25,22 +25,26 @@ def dataset_files(root: Path, name: str) -> dict[str, Any]:
     return manifest
 
 
-def test_publish_replaces_only_derived_data(tmp_path: Path) -> None:
-    """After replacement only new derived files remain, with one unchanged copy of the raw shard."""
+def test_publish_retains_tokens_and_updates_checkpoint_table(tmp_path: Path) -> None:
+    """Appended tokens retain old chunks; only the superseded combined checkpoint table is removed."""
     root, staging = tmp_path / "dataset", tmp_path / "staging"
     old, new = dataset_files(root, "old"), dataset_files(staging, "new")
+    new["tokenization"]["shards"].update(old["tokenization"]["shards"])
+    write_json_atomic(staging / "manifest.json", new)
     PreparedInputPublisher(root).publish(staging)
     assert read_manifest(root) == new
     assert file_digest(root / "raw.parquet") == old["trajectories"]["raw.parquet"]
-    assert sorted(path.name for path in root.glob("*.parquet")) == ["checkpoints-new.parquet", "raw.parquet", "tokens-new.parquet"]
+    assert sorted(path.name for path in root.glob("*.parquet")) == ["checkpoints-new.parquet", "raw.parquet", "tokens-new.parquet", "tokens-old.parquet"]
 
 
-@pytest.mark.parametrize("damage", ["old_file", "new_file", "raw_manifest", "split_manifest", "path_escape"])
+@pytest.mark.parametrize("damage", ["old_file", "new_file", "raw_manifest", "split_manifest", "path_escape", "dropped_tokens"])
 def test_failed_publish_preserves_current_dataset(tmp_path: Path, damage: str) -> None:
     """Publication validates ownership and hashes before changing the existing manifest or removing files."""
     root, staging = tmp_path / "dataset", tmp_path / "staging"
-    dataset_files(root, "old")
+    old = dataset_files(root, "old")
     new = dataset_files(staging, "new")
+    if damage != "dropped_tokens":
+        new["tokenization"]["shards"].update(old["tokenization"]["shards"])
     if damage == "old_file":
         (root / "tokens-old.parquet").write_text("edited")
     elif damage == "new_file":
@@ -49,7 +53,7 @@ def test_failed_publish_preserves_current_dataset(tmp_path: Path, damage: str) -
         new["trajectories"] = {}
     elif damage == "split_manifest":
         new["split_sha256"] = "changed"
-    else:
+    elif damage == "path_escape":
         new["tokenization"]["shards"] = {"../escape.parquet": "invalid"}
     write_json_atomic(staging / "manifest.json", new)
     before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
