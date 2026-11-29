@@ -15,12 +15,13 @@ from discovery_execution.harness.constants import (
     META_FILENAME, OUTPUT_TOKENS_PER_BLOCK, DEFAULT_BLOCKS,
 )
 from discovery_execution.harness.models import Problem, RunState
-from critic_only.constants import DEFAULT_SEED, HASH_SCALE, INPUT_PREFIX_BLOCKS, TRAJECTORY_SEEDS
+from critic_only.constants import DEFAULT_SEED, HASH_SCALE, INPUT_PREFIX_BLOCKS
 from discovery_execution.processing.constants import MANIFEST_FILENAME, SPLIT_FILENAME
 from discovery_execution.processing.checkpoint_reconstructor import CheckpointReconstructor
 from discovery_execution.processing.models import GradedCheckpoint
 from discovery_execution.processing.storage import checkpoint_snapshot, file_digest
 from critic_only.data.models import BranchOutcome, InputPrefix, PreparationConfig
+from critic_only.data.storage import CriticInputStorage
 
 
 def is_input_trajectory(metadata: dict[str, Any], horizon: int) -> bool:
@@ -46,21 +47,6 @@ def selection_fraction(key: str, seed: int) -> float:
     """
     digest = hashlib.sha256(f"{seed}:{key}".encode()).digest()
     return int.from_bytes(digest) / HASH_SCALE
-
-
-def select_unaided_examples(dataset: Dataset) -> Dataset:
-    """Keep only trajectories where the solver received no oracle sketch.
-
-    Args:
-        dataset: Example dataset containing an oracle boolean column.
-
-    Returns:
-        Dataset: Rows without solver-visible sketch injections; raises when no unaided rows remain.
-    """
-    selected = dataset.select([index for index, oracle in enumerate(dataset["oracle"]) if not oracle])
-    if not len(selected):
-        raise ValueError("no unaided histories available")
-    return selected
 
 
 def select_training_problems(dataset: Dataset, fraction: float) -> Dataset:
@@ -121,19 +107,30 @@ class CriticInputProcessor:
         self.indices = {name: index for index, name in enumerate(identities)}
         self.problem_indices = {key: index for index, key in enumerate(self.dataset["problem_key"])}
         self.problems: dict[str, Problem] = {}
+        self.pending = self._pending_trajectories()
 
-    def iter_inputs(self) -> Iterator[dict[str, Any]]:
-        """Yield individual histories for seeds 0–7; duplicate problem/condition/seed identities raise an error."""
-        self.checkpoint_rows.clear()
-        identities = set()
+    def _pending_trajectories(self) -> dict[str, dict[str, Any]]:
+        """Return eligible trajectories without token inputs; reject duplicate source identities or missing raw data."""
+        completed = CriticInputStorage(self.config.source_directory).completed_trajectories()
+        if not completed <= self.indices.keys():
+            raise ValueError("token inputs refer to missing raw trajectories")
+        identities, pending = set(), {}
         for name, text in zip(self.dataset["trajectory_id"], self.dataset["metadata"]):
             metadata = json.loads(text)
-            if not is_input_trajectory(metadata, DEFAULT_BLOCKS) or metadata["seed"] not in TRAJECTORY_SEEDS:
+            if not is_input_trajectory(metadata, DEFAULT_BLOCKS):
                 continue
             identity = tuple(metadata[key] for key in ("competition", "year", "problem_id", "model", "experiment", "seed"))
             if identity in identities:
                 raise ValueError(f"duplicate saved trajectory: {name}")
             identities.add(identity)
+            if name not in completed:
+                pending[name] = metadata
+        return pending
+
+    def iter_inputs(self) -> Iterator[dict[str, Any]]:
+        """Yield only missing individual histories; already tokenized trajectories are never reconstructed again."""
+        self.checkpoint_rows.clear()
+        for name, metadata in self.pending.items():
             try:
                 yield self._build_input(Path(name), metadata).model_dump()
             except (ValueError, IndexError, KeyError, TimeoutException) as error:

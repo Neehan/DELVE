@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -17,7 +18,7 @@ from discovery_execution.processing.storage import file_digest, load_parquet_spl
 class CriticInputStorage:
     """Own the saved token inputs and tokenizer.
 
-    save_inputs writes chunks by split. read_chunk checks one chunk; load_splits opens partitions for training. load_tokenizer and load_metadata restore the saved tokenizer and settings.
+    save_inputs appends staged chunks by split; completed_trajectories identifies saved rows. read_chunk checks one chunk; load_splits opens partitions for training. load_tokenizer and load_metadata restore the saved tokenizer and settings.
     """
 
     def __init__(self, directory: Path) -> None:
@@ -39,13 +40,13 @@ class CriticInputStorage:
         """
         manifest = read_manifest(self.directory)
         if manifest["tokenization"]["settings"].get("target") != CRITIC_TARGET:
-            raise ValueError("critic input objective changed; rerun setup with --reprocess")
+            raise ValueError("critic input objective changed; remove the model output and rerun setup to rebuild")
         if manifest["tokenization"]["settings"]["checkpoint_interval_tokens"] <= 0:
             raise ValueError("invalid saved checkpoint interval")
         return manifest
 
     def save_inputs(self, encoded: Dataset, tokenizer: PreTrainedTokenizerBase, settings: dict[str, Any]) -> dict[str, str]:
-        """Write token chunks by split, save the tokenizer, and record file hashes.
+        """Write new token chunks by split, retaining existing manifest entries for publication.
 
         Args:
             encoded: Tokenized examples with split assignments, both input versions, IDs, hashes, and labels.
@@ -55,9 +56,8 @@ class CriticInputStorage:
         Returns:
             dict[str, str]: Model-relative chunk paths and checksums, also recorded in the completed tokenization section.
         """
-        if "tokenization" in read_manifest(self.directory):
-            raise FileExistsError("token inputs already exist; rebuild through setup --reprocess")
-        checksums = {}
+        manifest = read_manifest(self.directory)
+        checksums = dict(manifest["tokenization"]["shards"]) if "tokenization" in manifest else {}
         for split in SPLITS:
             partition = encoded.filter(lambda assignment: assignment == split, input_columns=["split"], load_from_cache_file=False).remove_columns("split")
             folder = self.directory / split / CRITIC_SUBDIRECTORY / TOKENIZED_SUBDIRECTORY
@@ -71,13 +71,30 @@ class CriticInputStorage:
                 write_parquet_atomic(path, cast(pa.Table, rows.with_format("arrow")[:]).replace_schema_metadata(None))
                 digest = file_digest(path)
                 content_path = path.with_name(f"part-{chunk:05d}-{digest}.parquet")
+                if str(content_path.relative_to(self.directory)) in checksums:
+                    raise FileExistsError(content_path)
                 path.rename(content_path)
                 checksums[str(content_path.relative_to(self.directory))] = digest
         tokenizer.save_pretrained(self.directory / CRITIC_SUBDIRECTORY / TOKENIZER_SUBDIRECTORY)
-        manifest = read_manifest(self.directory)
         manifest["tokenization"] = {"settings": settings, "complete": True, "shards": checksums}
         write_json_atomic(self.directory / MANIFEST_FILENAME, manifest)
         return checksums
+
+    def completed_trajectories(self) -> set[str]:
+        """Return trajectory IDs with saved token inputs, verifying chunk hashes and rejecting duplicates."""
+        manifest = read_manifest(self.directory)
+        if "tokenization" not in manifest:
+            return set()
+        completed = set()
+        for name, digest in manifest["tokenization"]["shards"].items():
+            path = self.directory / name
+            if file_digest(path) != digest:
+                raise ValueError(f"token chunk changed: {path}")
+            for branch in pq.read_table(path, columns=["branch"])["branch"].to_pylist():
+                if branch["path"] in completed:
+                    raise ValueError(f"duplicate processed trajectory: {branch['path']}")
+                completed.add(branch["path"])
+        return completed
 
     def read_chunk(self, name: str, digest: str) -> Dataset:
         """Read one token chunk and reject changed file contents or token sequences.

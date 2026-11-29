@@ -25,10 +25,11 @@ from critic_only.constants import (
     TRAINING_MODES, DEFAULT_TRAINING_MODE, DEFAULT_LORA_RANK, DEFAULT_LORA_ALPHA,
     DEFAULT_TOKEN_BATCH_SIZE, DEFAULT_TOKEN_ACCUMULATION_STEPS, DEFAULT_TRAINABLE_LAYERS,
     DEFAULT_FINETUNING_LEARNING_RATE, DEFAULT_TRAINING_LOADER_WORKERS, DEFAULT_CPU_LOADER_WORKERS, DEFAULT_CHECKPOINT_STEPS,
-    DEFAULT_CHECKPOINT_LIMIT,
+    DEFAULT_CHECKPOINT_LIMIT, TRAJECTORY_SEEDS,
 )
-from critic_only.data.critic_input_processor import select_training_problems, select_unaided_examples, selection_fraction
+from critic_only.data.critic_input_processor import select_training_problems, selection_fraction
 from critic_only.data.critic_batcher import CriticBatcher
+from critic_only.data.seed_selection import select_seed_cohort, select_evaluation_seeds, validate_seeds
 from critic_only.data.storage import CriticInputStorage
 from critic_only.data.dataset_loader import load_critic_splits, input_signature
 from critic_only.eval.metrics import compute_metrics
@@ -58,6 +59,10 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--accumulation-steps", type=int)
     parser.add_argument("--logging-steps", type=int, default=DEFAULT_LOGGING_STEPS)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--unaided-seeds", type=int, nargs="+", default=list(TRAJECTORY_SEEDS),
+                        help="training-only unaided sampling seeds; default 0–7; validation stays at unaided 0–7")
+    parser.add_argument("--oracle-seeds", type=int, nargs="+", default=list(TRAJECTORY_SEEDS),
+                        help="training-only oracle sampling seeds; default 0–7; unused by ppo-critic")
     parser.add_argument("--resume", type=Path, help="resume this run's weights, optimizer, scheduler and RNG state")
     parser.add_argument("--checkpoint-steps", type=int, default=DEFAULT_CHECKPOINT_STEPS, help="validate and save every N optimizer updates")
     parser.add_argument("--cpu", action="store_true", help="use CPU execution for small local checks")
@@ -68,6 +73,8 @@ def parse_arguments() -> argparse.Namespace:
                         help="train the last N transformer layers, counting backward from the final layer; "
                              f"defaults to {DEFAULT_TRAINABLE_LAYERS}; counts at or above model depth select all blocks")
     args = parser.parse_args()
+    args.unaided_seeds = validate_seeds(args.unaided_seeds)
+    args.oracle_seeds = validate_seeds(args.oracle_seeds)
     configure_training_mode(args)
     configure_residual_penalty(args)
     if args.checkpoint_steps <= 0:
@@ -160,13 +167,14 @@ def training_arguments(args: argparse.Namespace) -> TrainingArguments:
                              dataloader_persistent_workers=workers > 0)
 
 
-def validate_training_run(args: argparse.Namespace, settings: CriticConfig, world_size: int) -> dict[str, Any]:
+def validate_training_run(args: argparse.Namespace, settings: CriticConfig, world_size: int, dataset: DatasetDict) -> dict[str, Any]:
     """Reject an occupied output directory or a resume with changed settings.
 
     Args:
         args: CLI settings, including the output directory and optional resume checkpoint.
         settings: Critic configuration and selected input-cache identity.
         world_size: Number of distributed training processes.
+        dataset: Selected train/validation inputs whose ordered IDs are recorded for replay.
 
     Returns:
         dict[str, Any]: Reproducibility record to write to training.json; raises if an existing run is incompatible.
@@ -175,7 +183,8 @@ def validate_training_run(args: argparse.Namespace, settings: CriticConfig, worl
     options["epochs"] = TRAINING_EPOCHS
     options["data"] = str(args.data)
     options["world_size"] = world_size
-    record = {"options": options, "critic": settings.model_dump()}
+    record = {"options": options, "critic": settings.model_dump(),
+              "selected_prefix_ids": {split: list(rows["prefix_id"]) for split, rows in dataset.items()}}
     path = args.output / "training.json"
     if args.resume is not None:
         if not args.resume.is_dir():
@@ -202,14 +211,15 @@ def select_training_splits(dataset: DatasetDict, args: argparse.Namespace) -> No
     if "train" not in dataset or "validation" not in dataset:
         raise ValueError("training requires nonempty problem-disjoint train and validation splits")
     dataset["train"] = select_training_problems(dataset["train"], args.training_problem_fraction)
-    dataset["train"] = dataset["train"].filter(lambda oracle, key: not oracle or
-        selection_fraction(f"oracle:{key}", DEFAULT_SEED) < args.oracle_supervision_fraction,
-        input_columns=["oracle", "problem_key"])
-    if args.variant != "ppo-critic" and not any(dataset["train"]["oracle"]):
-        raise ValueError("no training prefix has oracle outcomes under this coverage selection")
-    if args.variant == "ppo-critic":
-        dataset["train"] = select_unaided_examples(dataset["train"])
-    dataset["validation"] = select_unaided_examples(dataset["validation"])
+    problems = set(dataset["train"]["problem_key"])
+    oracle_problems = set()
+    if args.variant != "ppo-critic":
+        oracle_problems = {key for key in problems if
+            selection_fraction(f"oracle:{key}", DEFAULT_SEED) < args.oracle_supervision_fraction}
+        if not oracle_problems:
+            raise ValueError("no training prefix has oracle outcomes under this coverage selection")
+    dataset["train"] = select_seed_cohort(dataset["train"], args.unaided_seeds, args.oracle_seeds, oracle_problems)
+    dataset["validation"] = select_evaluation_seeds(dataset["validation"])
 
 
 def main() -> None:
@@ -233,7 +243,7 @@ def main() -> None:
                             residual_penalty=args.residual_penalty)
     select_training_splits(dataset, args)
     training = training_arguments(args)
-    record = validate_training_run(args, settings, training.world_size) if training.process_index == 0 else None
+    record = validate_training_run(args, settings, training.world_size, dataset) if training.process_index == 0 else None
     model = create_critic(settings, args.cpu)
     tokenizer = CriticInputStorage(args.data).load_tokenizer()
     batcher = CriticBatcher(tokenizer, manifest["tokenization"]["settings"]["checkpoint_interval_tokens"])

@@ -1,8 +1,8 @@
 # Critic-only experiments
 
-Predict correctness at 2×–5× from an approximately 1× solver prefix, where 1× = 4,096 tokens. Setup uses seeds 0–7 from unaided and oracle-at-zero runs: 1,000 training problems give 16,000 histories. Validation uses the remaining pre-2026 problems; test uses 2026 onward. Labels grade the last complete solve/revise box, excluding critique. The matching reference solution is visible only to the critic; future reasoning and labels never enter its input.
+Predict correctness at 2×–5× from an approximately 1× solver prefix, where 1× = 4,096 tokens. Training defaults to seeds 0–7 from unaided and oracle-at-zero runs: 1,000 training problems give 16,000 histories. Cached data may contain more seeds. Validation uses the remaining pre-2026 problems; test uses 2026 onward. Labels grade the last complete solve/revise box, excluding critique. The matching reference solution is visible only to the critic; future reasoning and labels never enter its input.
 
-All critics apply a width-512 GELU MLP to every solver token’s final-layer hidden state. Training averages BCE over four checkpoints and solver tokens, then across trajectories. Instructions, references and padding receive no loss. Validation measures the 1× endpoint on unaided histories; 5× `terminal_nll` selects the best checkpoint.
+All critics apply a width-512 GELU MLP to every solver token’s final-layer hidden state. Training averages BCE over four checkpoints and solver tokens, then across trajectories. Instructions, references and padding receive no loss. Validation and standalone evaluation use only unaided seeds 0–7 and measure the 1× endpoint; 5× `terminal_nll` selects the best checkpoint.
 
 PPO predicts four unrestricted logits. DE uses continuous discovery times: `V(r) = ∫₀ʳ λ exp(-λu) ε(r-u) du`, where `λ = softplus(discovery score)`. Execution probabilities at times 0–H are linearly interpolated and may decrease after revisions; oracle histories use `ε(r)` directly. The convolution is integrated analytically in log space. Generated-token counts estimate fractional elapsed blocks, with the saved 1× endpoint anchored exactly; prompts and references consume no solver budget.
 
@@ -25,4 +25,8 @@ Defaults: one epoch, random head, full tuning of eight Qwen blocks, LR 1e-5, bat
 
 `ppo-critic` trains on unaided histories; the other variants also use oracle histories. All supervise the same solver tokens and checkpoint labels. Training modes: `head` freezes Qwen, `lora` trains adapters, and `full` trains selected Qwen layers.
 
-Generation still uses 8,192-token blocks. Setup splits each into roughly equal halves of retokenized text, preserving original boundaries and reviewed grades; all ten analysis checkpoints are saved. Export does not re-grade legacy audits. To rebuild derived inputs, stop training and run setup with `--reprocess --destination data/outputs/processed-curves --solver-model qwen3-4b-instruct-2507`. Splits and source trajectories are retained; changed inputs require a new training run.
+Generation still uses 8,192-token blocks. Setup splits each into roughly equal halves of retokenized text, preserving original boundaries and reviewed grades; all ten analysis checkpoints are saved. Export does not re-grade legacy audits.
+
+Setup caches all available root seeds. Stop training and rerun the same setup command to add missing trajectories; completed token chunks and problem splits are retained. Changed source contents or processing settings fail. For an intentional rebuild, remove only the model’s processed directory and rerun setup, retaining the parent `splits.parquet`. A changed cache requires a new training run.
+
+Training filters cached rows with `--unaided-seeds` and `--oracle-seeds` (both default to 0–7); validation and test always use unaided 0–7. Missing or duplicate requested trajectories fail before model loading. `training.json` records selections and ordered input IDs. For the equal-count comparison, use `--variant ppo-critic --unaided-seeds 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15`; OraclePPO uses its default 8+8.
